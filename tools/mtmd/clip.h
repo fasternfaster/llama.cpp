@@ -165,5 +165,6 @@ struct clip_cap {
     bool has_vision;
     bool has_audio;
     bool has_gen_audio;
+    bool has_audio_stream; // projector mtmd_audio_stream_init can run
 };
 struct clip_cap clip_get_cap(const char * fname);

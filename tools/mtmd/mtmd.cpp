@@ -3278,13 +3278,14 @@ struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
     try {
         auto tmp = clip_get_cap(fname);
         mtmd_caps cap;
-        cap.inp_audio  = tmp.has_audio;
-        cap.inp_vision = tmp.has_vision;
-        cap.gen_audio  = tmp.has_gen_audio;
+        cap.inp_audio    = tmp.has_audio;
+        cap.inp_vision   = tmp.has_vision;
+        cap.gen_audio    = tmp.has_gen_audio;
+        cap.audio_stream = tmp.has_audio_stream;
         return cap;
     } catch (const std::exception & e) {
         LOG_ERR("%s: failed to get capabilities from file '%s': %s\n", __func__, fname, e.what());
-        return mtmd_caps{ false, false, false };
+        return mtmd_caps{ false, false, false, false };
     }
 }
 
@@ -3561,8 +3562,7 @@ bool mtmd_support_audio_stream(const mtmd_context * ctx) {
     if (!ctx->ctx_a || !ctx->text_model) {
         return false;
     }
-    const projector_type proj = clip_get_projector_type(ctx->ctx_a);
-    return proj == PROJECTOR_TYPE_VOXTRAL_RT || proj == PROJECTOR_TYPE_LFM3A;
+    return clip_projector_supports_audio_stream(clip_get_projector_type(ctx->ctx_a));
 }
 
 mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {

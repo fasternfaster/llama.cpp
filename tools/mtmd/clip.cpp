@@ -4737,9 +4737,18 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
 struct clip_cap clip_get_cap(const char * fname) {
     clip_cap res;
     clip_model_loader loader(fname, /* skip_tensors= */ true);
-    res.has_vision    = loader.has_vision;
-    res.has_audio     = loader.has_audio;
-    res.has_gen_audio = loader.has_gen_audio;
+    res.has_vision       = loader.has_vision;
+    res.has_audio        = loader.has_audio;
+    res.has_gen_audio    = loader.has_gen_audio;
+    res.has_audio_stream = false;
+    if (res.has_audio) {
+        std::string proj;
+        loader.get_string(KEY_AUDIO_PROJ_TYPE, proj, false);
+        if (proj.empty()) {
+            loader.get_string(KEY_PROJ_TYPE, proj, false);
+        }
+        res.has_audio_stream = clip_projector_supports_audio_stream(clip_projector_type_from_string(proj));
+    }
     return res;
 }
 

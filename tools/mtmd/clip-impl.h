@@ -673,6 +673,18 @@ static projector_type clip_projector_type_from_string(const std::string & str) {
     return PROJECTOR_TYPE_UNKNOWN;
 }
 
+// Projectors mtmd_audio_stream_init can run. Grow this only together with that switch.
+// Gemma 4 audio is a whole-clip projector in this tree until a stream exists for it.
+static bool clip_projector_supports_audio_stream(projector_type proj) {
+    switch (proj) {
+        case PROJECTOR_TYPE_VOXTRAL_RT:
+        case PROJECTOR_TYPE_LFM3A:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // RGB uint8 image
 struct clip_image_u8 {
     clip_image_size get_size() const {
