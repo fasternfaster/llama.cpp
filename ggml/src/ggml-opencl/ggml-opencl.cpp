@@ -9534,7 +9534,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                 max_op_us = op_us;
                 max_op_name = op_name != nullptr ? op_name : "";
             }
-            if (now_us - last_yield_us >= 16000) {
+            if (now_us - last_yield_us >= 32000) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
                 yields++;
                 last_yield_us = ggml_time_us();
@@ -9542,7 +9542,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             op_start_us = ggml_time_us();
             return;
         }
-        if (++dispatches_since_flush < 8) {
+        if (++dispatches_since_flush < 32) {
             return;
         }
         dispatches_since_flush = 0;
@@ -9554,7 +9554,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             clReleaseEvent(prev_marker.ev);
             prev_marker.ev = nullptr;
             const int64_t now_us = ggml_time_us();
-            if (now_us - last_yield_us >= 12000) {
+            if (now_us - graph_start_us >= 80000) {
                 in_heavy_graph = true;
                 clFinish(backend_ctx->queue);
                 if (cur_marker != nullptr) {
