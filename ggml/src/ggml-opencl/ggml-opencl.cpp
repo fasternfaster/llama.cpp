@@ -14,6 +14,9 @@
 #include "ggml.h"
 
 #include "cl-program-cache.h"
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 #include "libdl.h"
@@ -43,6 +46,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <vector>
 #include <string>
 #include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <cmath>
 #include <map>
@@ -10206,7 +10210,50 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
 #ifdef GGML_OPENCL_PROFILING
     command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
 #endif
-    CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+    backend_ctx->queue = nullptr;
+#ifdef CL_VERSION_2_0
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        strstr(ext_buffer.data(), "cl_khr_priority_hints") != NULL) {
+#ifndef CL_QUEUE_PRIORITY_KHR
+#define CL_QUEUE_PRIORITY_KHR 0x1096
+#endif
+#ifndef CL_QUEUE_PRIORITY_LOW_KHR
+#define CL_QUEUE_PRIORITY_LOW_KHR 0x1099
+#endif
+#if !defined(_WIN32)
+        using fn_clCreateCommandQueueWithProperties = cl_command_queue (*)(
+            cl_context, cl_device_id, const cl_queue_properties *, cl_int *);
+        static fn_clCreateCommandQueueWithProperties pfn_create_queue_props = []() {
+            void * h = dlopen("libOpenCL.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) h = dlopen("/vendor/lib64/libOpenCL.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) h = dlopen("/vendor/lib64/libOpenCL.so", RTLD_LAZY);
+            return h ? (fn_clCreateCommandQueueWithProperties) dlsym(h, "clCreateCommandQueueWithProperties") : nullptr;
+        }();
+        if (pfn_create_queue_props != nullptr) {
+            const cl_queue_properties queue_props[] = {
+                CL_QUEUE_PROPERTIES, command_queue_props,
+                CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR,
+                0
+            };
+            backend_ctx->queue = pfn_create_queue_props(context, device, queue_props, &err);
+            if (err != CL_SUCCESS || backend_ctx->queue == nullptr) {
+                GGML_LOG_INFO("ggml_opencl: low-priority queue creation failed (err=%d); falling back to default queue\n", err);
+                backend_ctx->queue = nullptr;
+            } else {
+                GGML_LOG_INFO("ggml_opencl: created Adreno low-priority command queue (CL_QUEUE_PRIORITY_LOW_KHR)\n");
+            }
+        } else {
+            GGML_LOG_INFO("ggml_opencl: clCreateCommandQueueWithProperties unavailable; using default queue\n");
+        }
+#endif
+    }
+#endif
+    if (backend_ctx->queue == nullptr) {
+        if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
+            GGML_LOG_INFO("ggml_opencl: using default priority Adreno command queue\n");
+        }
+        CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+    }
 
     // delay kernel loading until the first buffer is created
     // load_cl_kernels(backend_ctx.get());
@@ -12145,6 +12192,74 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
 
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    struct MarkerGuard {
+        cl_event ev = nullptr;
+        ~MarkerGuard() {
+            if (ev != nullptr) {
+                clReleaseEvent(ev);
+            }
+        }
+    } prev_marker;
+    int dispatches_since_flush = 0;
+    const int64_t graph_start_us = ggml_time_us();
+    int64_t last_yield_us = graph_start_us;
+    int64_t op_start_us = graph_start_us;
+    bool in_heavy_graph = false;
+    int yields = 0;
+    int64_t max_op_us = 0;
+    const char * max_op_name = "";
+    auto maybe_flush_adreno = [&](const char * op_name) {
+        if (backend_ctx->gpu_family != GPU_FAMILY::ADRENO) {
+            return;
+        }
+        if (in_heavy_graph) {
+            clFinish(backend_ctx->queue);
+            const int64_t now_us = ggml_time_us();
+            const int64_t op_us = now_us - op_start_us;
+            if (op_us > max_op_us) {
+                max_op_us = op_us;
+                max_op_name = op_name != nullptr ? op_name : "";
+            }
+            if (now_us - last_yield_us >= 32000) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                yields++;
+                last_yield_us = ggml_time_us();
+            }
+            op_start_us = ggml_time_us();
+            return;
+        }
+        if (++dispatches_since_flush < 32) {
+            return;
+        }
+        dispatches_since_flush = 0;
+        cl_event cur_marker = nullptr;
+        cl_int mk_err = clEnqueueMarkerWithWaitList(backend_ctx->queue, 0, nullptr, &cur_marker);
+        clFlush(backend_ctx->queue);
+        if (prev_marker.ev != nullptr) {
+            clWaitForEvents(1, &prev_marker.ev);
+            clReleaseEvent(prev_marker.ev);
+            prev_marker.ev = nullptr;
+            const int64_t now_us = ggml_time_us();
+            if (now_us - graph_start_us >= 80000) {
+                in_heavy_graph = true;
+                clFinish(backend_ctx->queue);
+                if (cur_marker != nullptr) {
+                    clReleaseEvent(cur_marker);
+                    cur_marker = nullptr;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                yields++;
+                last_yield_us = ggml_time_us();
+                op_start_us = last_yield_us;
+                return;
+            }
+        }
+        if (mk_err == CL_SUCCESS && cur_marker != nullptr) {
+            prev_marker.ev = cur_marker;
+        } else if (cur_marker != nullptr) {
+            clReleaseEvent(cur_marker);
+        }
+    };
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -12164,11 +12279,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            maybe_flush_adreno(ggml_op_name(node->op));
             i += 2;
             continue;
         }
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_group_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            maybe_flush_adreno(ggml_op_name(node->op));
             i += 2;
             continue;
         }
@@ -12182,6 +12299,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             ggml_opencl_can_fuse_moe_bias_glu(cgraph, i)) {
             ggml_cl_moe_bias_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2],
                                        cgraph->nodes[i+3], cgraph->nodes[i+4]);
+            maybe_flush_adreno(ggml_op_name(node->op));
             i += 4;
             continue;
         }
@@ -12194,6 +12312,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             const ggml_tensor * bias_combine_out = nullptr;
             if (ggml_opencl_can_fuse_moe_bias_combine(cgraph, i, &bias_combine_out)) {
                 ggml_cl_moe_bias_combine_fused(backend, node, cgraph->nodes[i+1], bias_combine_out);
+                maybe_flush_adreno(ggml_op_name(node->op));
                 i += 2 * (int)node->ne[1];   // ADD_ID + MUL + k VIEWs + (k-1) ADDs
                 continue;
             }
@@ -12203,6 +12322,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             const ggml_tensor * combine_out = nullptr;
             if (ggml_opencl_can_fuse_moe_combine(cgraph, i, &combine_out)) {
                 ggml_cl_moe_combine_fused(backend, node, combine_out);
+                maybe_flush_adreno(ggml_op_name(node->op));
                 i += 2 * (int)node->ne[1] - 1;   // skip the k VIEWs + (k-1) ADDs
                 continue;
             }
@@ -12214,11 +12334,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_add &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_rms_norm_mul_add_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            maybe_flush_adreno(ggml_op_name(node->op));
             i += 2;
             continue;
         }
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
             ggml_opencl_op_rms_norm_fused(backend, node, cgraph->nodes[i+1]);
+            maybe_flush_adreno(ggml_op_name(node->op));
             i++;
             continue;
         }
@@ -12233,6 +12355,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         if (backend_ctx->fuse_mm_glu && !backend_ctx->disable_fusion &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU })) {
             ggml_cl_mul_mat_q4_k_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            maybe_flush_adreno(ggml_op_name(node->op));
             i += 2;
             continue;
         }
@@ -12243,6 +12366,15 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+        maybe_flush_adreno(ggml_op_name(node->op));
+    }
+
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
+        const int64_t total_us = ggml_time_us() - graph_start_us;
+        if (total_us >= 1000000) {
+            GGML_LOG_INFO("ggml_opencl: heavy graph ms=%lld yields=%d max_op=%s (%lld ms)\n",
+                          (long long)(total_us / 1000), yields, max_op_name, (long long)(max_op_us / 1000));
+        }
     }
 
     return GGML_STATUS_SUCCESS;
