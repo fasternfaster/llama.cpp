@@ -1039,7 +1039,8 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_LFM3A_GEN:
             {
                 const auto    gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
-                const int64_t n_cb        = ctx->model.gen_code_embd_w->ne[2];
+                const int64_t n_cb        = ctx->model.hparams.gen_code_n_cb;
+                GGML_ASSERT(n_cb > 0);
                 bool all_known = false;
                 int  n_frames  = 1;
                 if (params && params->codes) {
