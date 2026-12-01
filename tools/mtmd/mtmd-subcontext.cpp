@@ -2,6 +2,7 @@
 #include "mtmd-graph.h"
 #include "models/models.h"
 #include "mtmd-audio.h"
+#include "mtmd.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -173,13 +175,13 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
     return batch;
 }
 
-void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
+void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch, const mtmd_subctx_encode_params * params) {
     support_info_graph info;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
         // try to enable flash attention to see if it's supported
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
-        info = reserve_compute_meta(batch);
+        info = reserve_compute_meta(batch, params);
         if (!info.fattn && info.fattn_op) {
             auto op = info.fattn_op;
             LOG_WRN("%s: *****************************************************************\n", __func__);
@@ -198,10 +200,10 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s: please report this on github as an issue\n", __func__);
             LOG_WRN("%s: *****************************************************************\n", __func__);
             flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
-            reserve_compute_meta(batch);
+            reserve_compute_meta(batch, params);
         }
     } else {
-        info = reserve_compute_meta(batch);
+        info = reserve_compute_meta(batch, params);
         if (!info.fattn && flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
             LOG_WRN("%s: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)\n", __func__);
         }
@@ -240,8 +242,8 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
     }
 }
 
-mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
-    ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
+mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch, const mtmd_subctx_encode_params * params) {
+    ggml_cgraph * gf = mtmd_get_graph_builder(this, batch, params)->build();
     ggml_backend_sched_reserve(backends.sched.get(), gf);
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
@@ -606,6 +608,35 @@ bool mtmd_subcontext::encode_kokoro(mtmd_subctx_encode_params * params) {
     return true;
 }
 
+namespace {
+struct mtmd_gen_stage_slot {
+    mtmd_gen_stage_us us;
+    bool valid = false;
+};
+
+thread_local mtmd_gen_stage_slot g_mtmd_gen_stage;
+
+int64_t mtmd_subctx_mono_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+
+bool mtmd_subctx_gen_stage_take(struct mtmd_gen_stage_us * out) {
+    if (out == nullptr || !g_mtmd_gen_stage.valid) {
+        return false;
+    }
+    *out = g_mtmd_gen_stage.us;
+    g_mtmd_gen_stage.valid = false;
+    return true;
+}
+
+void mtmd_subctx_gen_stage_set_istft(int64_t istft_us) {
+    if (g_mtmd_gen_stage.valid) {
+        g_mtmd_gen_stage.us.istft_us = istft_us;
+    }
+}
+
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
@@ -616,9 +647,11 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return false;
     }
 
-    // if buffers are not allocated, we need to do a warmup run to allocate them
+    // if buffers are not allocated, we need to do a warmup run to allocate them.
+    // Pass this call's params: a gen-audio measure with no codes builds the depthformer,
+    // and those weights are not resident when the NPU file holds them.
     if (!is_allocated) {
-        warmup(*params->imgs);
+        warmup(*params->imgs, params);
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO && !params->kokoro) {
@@ -641,6 +674,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
 
+    // LFM3 speech-out rebuilds this graph on every pass. The clocks split that
+    // rebuild from input upload, host submit, the scheduler's existing queue
+    // wait, and the copy. Other projectors keep the single compute call.
+    const bool stage_on = model.proj_type == PROJECTOR_TYPE_LFM3A_GEN
+        && params->gen_process != MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN;
+    int64_t t_build0 = 0;
+    int64_t t_prep0 = 0;
+    int64_t t_enq0 = 0;
+    int64_t t_enq1 = 0;
+    int64_t t_wait1 = 0;
+    if (stage_on) {
+        t_build0 = mtmd_subctx_mono_us();
+    }
+
     // build the inference graph
     ggml_backend_sched_reset(backends.sched.get());
     ggml_cgraph * gf = mtmd_get_graph_builder(this, imgs, params)->build();
@@ -652,6 +699,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (!ggml_backend_sched_alloc_graph(backends.sched.get(), gf)) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
+    }
+    if (stage_on) {
+        t_prep0 = mtmd_subctx_mono_us();
     }
 
     // set inputs
@@ -1936,8 +1986,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             break;
         case PROJECTOR_TYPE_LFM3A_GEN:
             {
-                const int64_t n_cb    = model.gen_code_embd_w->ne[2];
-                const int64_t n_vocab = model.gen_code_embd_w->ne[1];
+                const int64_t n_cb    = hparams.gen_code_n_cb;
+                const int64_t n_vocab = hparams.gen_code_n_vocab;
+                GGML_ASSERT(n_cb > 0 && n_vocab > 0);
                 if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
                     GGML_ASSERT(params->codes != nullptr);
                     // codes index the FSQ table via ggml_get_rows, the end-of-audio code has no waveform
@@ -2613,7 +2664,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
-    auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    ggml_status status;
+    if (stage_on) {
+        // Same two steps as ggml_backend_sched_graph_compute. The async call
+        // returns after submit; synchronize is the one barrier wait already
+        // inside that function. Splitting them adds no second wait.
+        t_enq0 = mtmd_subctx_mono_us();
+        status = ggml_backend_sched_graph_compute_async(backends.sched.get(), gf);
+        t_enq1 = mtmd_subctx_mono_us();
+        ggml_backend_sched_synchronize(backends.sched.get());
+        t_wait1 = mtmd_subctx_mono_us();
+    } else {
+        status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
@@ -3011,6 +3074,24 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     //
     // Debug: dump final embeddings if MTMD_DEBUG_EMBEDDINGS is set
     //
+
+    if (stage_on) {
+        const int64_t t_read1 = mtmd_subctx_mono_us();
+        mtmd_gen_stage_us s = {};
+        s.build_us = t_prep0 - t_build0;
+        s.prep_us  = t_enq0 - t_prep0;
+        s.enq_us   = t_enq1 - t_enq0;
+        s.gpu_us   = t_wait1 - t_enq1;
+        s.read_us  = t_read1 - t_wait1;
+        s.istft_us = 0;
+        if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+            s.kind = 3;
+        } else {
+            s.kind = ggml_graph_get_tensor(gf, "out_feats") != nullptr ? 1 : 2;
+        }
+        g_mtmd_gen_stage.us = s;
+        g_mtmd_gen_stage.valid = true;
+    }
 
     if (debug_output_embeddings && embeddings != nullptr) {
         const int64_t n_embd = embeddings->ne[0];

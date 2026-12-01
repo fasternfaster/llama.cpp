@@ -1479,10 +1479,11 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool skip_gen_depthformer = false) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
+        std::vector<ggml_tensor *> host_rows_to_load;
 
         auto fin = open_ifstream_binary(fname);
         if (!fin) {
@@ -1493,6 +1494,10 @@ struct mtmd_model_loader {
         const char * prefix = model.modality == MTMD_MODALITY_AUDIO ? "a"
                              : model.modality == MTMD_MODALITY_GEN_AUDIO ? "a.gen.code"
                              : "v";
+        // The NPU file already holds these weights. Unified RAM, so a second copy is wasted.
+        const bool skip_lfm_depth = skip_gen_depthformer
+            && model.modality == MTMD_MODALITY_GEN_AUDIO
+            && model.proj_type == PROJECTOR_TYPE_LFM3A_GEN;
 
         // get offsets
         for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
@@ -1532,6 +1537,40 @@ struct mtmd_model_loader {
                 model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
             }
             return cur;
+        };
+
+        // OpenCL get_rows implements f32, f16, and i32. Any other type of this table is
+        // evaluated on the CPU, and a GPU-resident copy is transferred back every frame.
+        auto get_rows_tensor = [&](const std::string & name) {
+            ggml_tensor * meta = ggml_get_tensor(ctx_meta.get(), name.c_str());
+            if (!meta) {
+                throw std::runtime_error(mtmd_format("%s: unable to find tensor %s\n", __func__, name.c_str()));
+            }
+            const bool rows_on_opencl = meta->type == GGML_TYPE_F32 || meta->type == GGML_TYPE_F16 || meta->type == GGML_TYPE_I32;
+            if (rows_on_opencl || ggml_backend_buft_is_host(buft)) {
+                return get_tensor(name);
+            }
+            if (loaded_tensor_names.count(name)) {
+                throw std::runtime_error(mtmd_format("%s: tensor already loaded: %s\n", __func__, name.c_str()));
+            }
+            if (!model.ctx_host_rows) {
+                ggml_init_params host_params = {
+                    /*.mem_size   =*/ 4 * ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                model.ctx_host_rows.reset(ggml_init(host_params));
+                if (!model.ctx_host_rows) {
+                    throw std::runtime_error(mtmd_format("%s: failed to init host row context\n", __func__));
+                }
+            }
+            ggml_tensor * data_tensor = ggml_dup_tensor(model.ctx_host_rows.get(), meta);
+            ggml_set_name(data_tensor, meta->name);
+            loaded_tensor_names.insert(name);
+            host_rows_to_load.push_back(data_tensor);
+            LOG_INF("%s: %s (%s, %.2f MiB) stays on CPU for get_rows\n",
+                    __func__, name.c_str(), ggml_type_name(meta->type), ggml_nbytes(meta) / 1024.0 / 1024.0);
+            return data_tensor;
         };
 
         // pocket-tts: the encoder and the decoder share the same layout, only the prefix differs
@@ -1626,11 +1665,13 @@ struct mtmd_model_loader {
 
         model.class_embedding = get_tensor(TN_CLASS_EMBD, false);
 
-        model.pre_ln_w = get_tensor(mtmd_format(TN_LN_PRE, prefix, "weight"), false);
-        model.pre_ln_b = get_tensor(mtmd_format(TN_LN_PRE, prefix, "bias"),   false);
+        if (!skip_lfm_depth) {
+            model.pre_ln_w = get_tensor(mtmd_format(TN_LN_PRE, prefix, "weight"), false);
+            model.pre_ln_b = get_tensor(mtmd_format(TN_LN_PRE, prefix, "bias"),   false);
 
-        model.post_ln_w = get_tensor(mtmd_format(TN_LN_POST, prefix, "weight"), false);
-        model.post_ln_b = get_tensor(mtmd_format(TN_LN_POST, prefix, "bias"),   false);
+            model.post_ln_w = get_tensor(mtmd_format(TN_LN_POST, prefix, "weight"), false);
+            model.post_ln_b = get_tensor(mtmd_format(TN_LN_POST, prefix, "bias"),   false);
+        }
 
         // every vision encoder starts with a patch embedding, except the ones with their own stem
         const bool has_patch_embd = (
@@ -1646,10 +1687,12 @@ struct mtmd_model_loader {
         model.norm_embd_w = get_tensor(mtmd_format(TN_NORM_EMBD, "weight"), false);
         model.norm_embd_b = get_tensor(mtmd_format(TN_NORM_EMBD, "bias"),   false);
 
-        model.position_embeddings = get_tensor(mtmd_format(TN_POS_EMBD, prefix), false);
+        if (!skip_lfm_depth) {
+            model.position_embeddings = get_tensor(mtmd_format(TN_POS_EMBD, prefix), false);
 
-        // lfm3vl
-        model.lfm3vl_embedding_norm_w = get_tensor(mtmd_format(TN_LFM3VL_EMBEDDING_NORM, prefix, "weight"), false);
+            // lfm3vl
+            model.lfm3vl_embedding_norm_w = get_tensor(mtmd_format(TN_LFM3VL_EMBEDDING_NORM, prefix, "weight"), false);
+        }
 
         const bool has_standard_layers = (
             model.proj_type != PROJECTOR_TYPE_GEMMA3NV &&
@@ -1663,7 +1706,8 @@ struct mtmd_model_loader {
             model.proj_type != PROJECTOR_TYPE_VIBEVOICE_ASR &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX_SPKENC &&
-            model.proj_type != PROJECTOR_TYPE_YUE2_GEN);
+            model.proj_type != PROJECTOR_TYPE_YUE2_GEN
+        ) && !skip_lfm_depth;
 
         // layers
         const int n_layers_to_load = has_standard_layers ? hparams.n_layer : 0;
@@ -2879,17 +2923,43 @@ struct mtmd_model_loader {
                     // note for contributor: this is one-off fix, do not repeat this for future models
                     model.gen_voices = { {"female", {}}, {"male", {}} };
 
-                    // depthformer, the generic loop above loaded the a.gen.code.blk.* tensors
-                    for (int il = 0; il < hparams.n_layer; ++il) {
-                        model.layers[il].attn_gate_w = get_tensor(mtmd_format(TN_ATTN_GATE, prefix, il, "weight"));
+                    // [n_embd, n_vocab, n_codebooks]. The all-known feedback path only needs this shape.
+                    ggml_tensor * embd_meta = ggml_get_tensor(ctx_meta.get(), "a.gen.code.embd.weight");
+                    if (embd_meta == nullptr || embd_meta->ne[1] <= 0 || embd_meta->ne[2] <= 0) {
+                        throw std::runtime_error(mtmd_format("%s: a.gen.code.embd.weight is missing\n", __func__));
                     }
-                    model.gen_code_proj_in_w   = get_tensor(mtmd_format(TN_A_GEN_CODE_PROJ_IN,   "weight"));
-                    model.gen_code_proj_in_b   = get_tensor(mtmd_format(TN_A_GEN_CODE_PROJ_IN,   "bias"));
-                    model.gen_code_embd_w      = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD,      "weight")); // tied head
-                    model.gen_code_out_embd_w  = get_tensor(mtmd_format(TN_A_GEN_CODE_OUT_EMBD,  "weight"));
-                    model.gen_code_norm_w      = get_tensor(mtmd_format(TN_A_GEN_CODE_NORM,      "weight"));
-                    model.gen_code_head_norm_w = get_tensor(mtmd_format(TN_A_GEN_CODE_HEAD_NORM, "weight"));
-                    model.gen_code_mask_embd   = get_tensor(TN_A_GEN_CODE_MASK_EMBD);
+                    hparams.gen_code_n_vocab = (int32_t) embd_meta->ne[1];
+                    hparams.gen_code_n_cb    = (int32_t) embd_meta->ne[2];
+
+                    if (skip_lfm_depth) {
+                        size_t skipped = 0;
+                        for (const auto & kv : tensor_offset) {
+                            const std::string & name = kv.first;
+                            if (name.rfind("a.gen.code.", 0) != 0 || name == "a.gen.code.out_embd.weight") {
+                                continue;
+                            }
+                            ggml_tensor * t = ggml_get_tensor(ctx_meta.get(), name.c_str());
+                            if (t) {
+                                skipped += ggml_nbytes(t);
+                            }
+                        }
+                        model.gen_depth_external = true;
+                        model.gen_depth_skipped_bytes = skipped;
+                        LOG_INF("%s: LFM3 depthformer stays in the NPU file, skipped %.2f MiB of mmproj tensors\n",
+                                __func__, skipped / (1024.0 * 1024.0));
+                    } else {
+                        // depthformer, the generic loop above loaded the a.gen.code.blk.* tensors
+                        for (int il = 0; il < hparams.n_layer; ++il) {
+                            model.layers[il].attn_gate_w = get_tensor(mtmd_format(TN_ATTN_GATE, prefix, il, "weight"));
+                        }
+                        model.gen_code_proj_in_w   = get_tensor(mtmd_format(TN_A_GEN_CODE_PROJ_IN,   "weight"));
+                        model.gen_code_proj_in_b   = get_tensor(mtmd_format(TN_A_GEN_CODE_PROJ_IN,   "bias"));
+                        model.gen_code_embd_w      = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD,      "weight")); // tied head
+                        model.gen_code_norm_w      = get_tensor(mtmd_format(TN_A_GEN_CODE_NORM,      "weight"));
+                        model.gen_code_head_norm_w = get_tensor(mtmd_format(TN_A_GEN_CODE_HEAD_NORM, "weight"));
+                        model.gen_code_mask_embd   = get_tensor(TN_A_GEN_CODE_MASK_EMBD);
+                    }
+                    model.gen_code_out_embd_w  = get_rows_tensor(mtmd_format(TN_A_GEN_CODE_OUT_EMBD, "weight"));
 
                     // codec decoder: FSQ level table, one projection over all codebooks, LFM3 decoder -> polar STFT frames
                     auto & c2w = model.c2w;
@@ -4475,6 +4545,29 @@ struct mtmd_model_loader {
                     }
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+                if (!host_rows_to_load.empty()) {
+                    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+                    model.buf_host_rows.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_host_rows.get(), cpu_buft));
+                    if (!model.buf_host_rows) {
+                        throw std::runtime_error(mtmd_format("%s: failed to allocate host row buffer\n", __func__));
+                    }
+                    for (ggml_tensor * cur : host_rows_to_load) {
+                        auto it_off = tensor_offset.find(cur->name);
+                        GGML_ASSERT(it_off != tensor_offset.end() && "no offset for host row tensor");
+                        fin.clear();
+                        fin.seekg(it_off->second, std::ios::beg);
+                        if (!fin) {
+                            throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, cur->name));
+                        }
+                        const size_t num_bytes = ggml_nbytes(cur);
+                        read_buf.resize(num_bytes);
+                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                        if (!fin) {
+                            throw std::runtime_error(mtmd_format("%s: failed to read tensor %s\n", __func__, cur->name));
+                        }
+                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                    }
+                }
             } else {
                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
@@ -4637,18 +4730,18 @@ struct mtmd_model_loader {
 // loading
 //
 
-mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft) {
+mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft, ggml_backend_buffer_type_t buft_gen_a) {
     mtmd_model_loader loader(fname,
         /* skip_tensors */ false,
         params.progress_callback,
         params.progress_callback_user_data);
 
-    auto load = [&](mtmd_modality modality) {
+    auto load = [&](mtmd_modality modality, ggml_backend_buffer_type_t target_buft) {
         auto model = std::make_unique<mtmd_model>();
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, target_buft, params.no_alloc, params.skip_gen_depthformer);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
@@ -4658,18 +4751,18 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
 
     mtmd_models res;
     if (loader.has_vision) {
-        res.v = load(MTMD_MODALITY_VISION);
+        res.v = load(MTMD_MODALITY_VISION, buft);
     }
 
     // TODO: we don't support audio for Gemma 3N, but GGUF contains audio tensors
     // we can remove this check when we implement audio support for Gemma 3N
     const bool skip_audio = params.skip_audio || (res.v && res.v->proj_type == PROJECTOR_TYPE_GEMMA3NV);
     if (loader.has_audio && !skip_audio) {
-        res.a = load(MTMD_MODALITY_AUDIO);
+        res.a = load(MTMD_MODALITY_AUDIO, buft);
     }
 
     if (loader.has_gen_audio) {
-        res.gen_a = load(MTMD_MODALITY_GEN_AUDIO);
+        res.gen_a = load(MTMD_MODALITY_GEN_AUDIO, buft_gen_a ? buft_gen_a : buft);
     }
 
     return res;

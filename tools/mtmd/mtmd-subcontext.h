@@ -197,7 +197,7 @@ struct mtmd_subcontext {
     bool encode(mtmd_subctx_encode_params * params);
 
     // reserve the compute buffers for the given batch
-    void warmup(const mtmd_image_f32_batch & batch);
+    void warmup(const mtmd_image_f32_batch & batch, const mtmd_subctx_encode_params * params = nullptr);
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
@@ -231,5 +231,11 @@ private:
     bool encode_kokoro(mtmd_subctx_encode_params * params);
 
     // only initialize backend buffers, but do not allocate them yet
-    support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);
+    support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch, const mtmd_subctx_encode_params * params = nullptr);
 };
+
+// Audio-gen graphs only. take() clears the record. set_istft() attaches the
+// host waveform time to the record encode() just published.
+struct mtmd_gen_stage_us;
+bool mtmd_subctx_gen_stage_take(struct mtmd_gen_stage_us * out);
+void mtmd_subctx_gen_stage_set_istft(int64_t istft_us);
