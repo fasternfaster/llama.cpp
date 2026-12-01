@@ -5595,7 +5595,8 @@ static json get_res_model_info(const server_context_meta & meta) {
             meta.has_inp_image,
             meta.has_inp_audio,
             meta.has_inp_video,
-            meta.model_output_modalities)},
+            meta.model_output_modalities,
+            meta.has_audio_stream)},
         {"created",  std::time(0)},
         {"owned_by", "llamacpp"},
         {"meta",     {
