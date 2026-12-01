@@ -1602,6 +1602,7 @@ struct mtmd_model_params {
     bool no_alloc = false; // only create the tensors, do not read their data
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
+    bool skip_audio = false; // BindX: never load the audio model, even if the file has audio tensors
 };
 
 // the modalities of an mmproj file, a missing one is nullptr
