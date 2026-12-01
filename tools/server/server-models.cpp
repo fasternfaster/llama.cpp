@@ -380,12 +380,14 @@ void server_model_meta::update_caps(const common_params & base) {
     bool inp_image = false;
     bool inp_audio = false;
     bool gen_audio = false;
+    bool audio_stream = false;
     try {
         if (!params.no_mmproj && !params.mmproj.path.empty()) {
             mtmd_caps caps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
             inp_image = caps.inp_vision;
             inp_audio = caps.inp_audio;
             gen_audio = caps.gen_audio;
+            audio_stream = caps.audio_stream;
         }
     } catch (const std::exception & e) {
         LOG_WRN("failed to read the multimodal capabilities of '%s': %s\n", name.c_str(), e.what());
@@ -403,7 +405,7 @@ void server_model_meta::update_caps(const common_params & base) {
     }
 
     // offline discovery cannot see video; a loaded model reports it
-    architecture = server_model_architecture_json(inp_image, inp_audio, false, output_modalities);
+    architecture = server_model_architecture_json(inp_image, inp_audio, false, output_modalities, audio_stream);
 }
 
 //

@@ -269,7 +269,8 @@ json server_model_architecture_json(
         bool inp_image,
         bool inp_audio,
         bool inp_video,
-        const std::vector<std::string> & output_modalities) {
+        const std::vector<std::string> & output_modalities,
+        bool audio_stream) {
     std::vector<std::string> input_modalities = {"text"};
     if (inp_image) {
         input_modalities.push_back("image");
@@ -284,6 +285,7 @@ json server_model_architecture_json(
     return {
         {"input_modalities",  input_modalities},
         {"output_modalities", output_modalities},
+        {"audio_stream",      audio_stream},
     };
 }
 

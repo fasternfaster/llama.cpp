@@ -5316,9 +5316,10 @@ struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
     try {
         auto tmp = mtmd_model_get_caps(fname);
         mtmd_caps cap;
-        cap.inp_audio  = tmp.has_audio;
-        cap.inp_vision = tmp.has_vision;
-        cap.gen_audio  = tmp.has_gen_audio;
+        cap.inp_audio    = tmp.has_audio;
+        cap.inp_vision   = tmp.has_vision;
+        cap.gen_audio    = tmp.has_gen_audio;
+        cap.audio_stream = tmp.has_audio_stream;
         return cap;
     } catch (const std::exception & e) {
         LOG_ERR("%s: failed to get capabilities from file '%s': %s\n", __func__, fname, e.what());
