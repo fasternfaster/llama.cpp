@@ -5069,9 +5069,18 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
 mtmd_model_caps mtmd_model_get_caps(const char * fname) {
     mtmd_model_caps res;
     mtmd_model_loader loader(fname, /* skip_tensors= */ true);
-    res.has_vision    = loader.has_vision;
-    res.has_audio     = loader.has_audio;
-    res.has_gen_audio = loader.has_gen_audio;
+    res.has_vision       = loader.has_vision;
+    res.has_audio        = loader.has_audio;
+    res.has_gen_audio    = loader.has_gen_audio;
+    res.has_audio_stream = false;
+    if (res.has_audio) {
+        std::string proj;
+        loader.get_string(KEY_AUDIO_PROJ_TYPE, proj, false);
+        if (proj.empty()) {
+            loader.get_string(KEY_PROJ_TYPE, proj, false);
+        }
+        res.has_audio_stream = mtmd_projector_supports_audio_stream(projector_type_from_string(proj));
+    }
     return res;
 }
 

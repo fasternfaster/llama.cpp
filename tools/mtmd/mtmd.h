@@ -424,6 +424,7 @@ struct mtmd_caps {
     bool inp_vision;
     bool inp_audio;
     bool gen_audio;
+    bool audio_stream; // realtime transcription, see mtmd_support_audio_stream()
 };
 MTMD_API struct mtmd_caps mtmd_get_cap_from_file(const char * mmproj_fname);
 

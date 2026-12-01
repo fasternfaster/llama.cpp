@@ -134,7 +134,8 @@ json server_model_architecture_json(
         bool inp_image,
         bool inp_audio,
         bool inp_video,
-        const std::vector<std::string> & output_modalities);
+        const std::vector<std::string> & output_modalities,
+        bool audio_stream = false);
 
 //
 // lora utils

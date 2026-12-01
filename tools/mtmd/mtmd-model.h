@@ -1757,6 +1757,7 @@ struct mtmd_model_caps {
     bool has_vision;
     bool has_audio;
     bool has_gen_audio;
+    bool has_audio_stream;
 };
 
 // read the modalities of an mmproj file without loading its tensors

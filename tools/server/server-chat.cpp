@@ -847,11 +847,21 @@ json convert_speech_to_tts(const json & inp_body) {
 }
 
 llama_tokens server_chat_get_asr_prompt(const llama_model * model) {
+    const llama_vocab * vocab = llama_model_get_vocab(model);
     const char * src = llama_model_chat_template(model, "asr");
     if (src == nullptr) {
+        // LFM3-Omni ships no named "asr" template. The default template still marks the
+        // family (<additional_tools>). Fill the same ChatML turn the on-device live path
+        // tokenizes, so intent=transcription transcribes instead of answering. A named
+        // template, including LFM3-Audio's Jinja, is rendered below and is not replaced.
+        const char * def = llama_model_chat_template(model, nullptr);
+        if (def != nullptr && std::string(def).find("<additional_tools>") != std::string::npos) {
+            const std::string prompt =
+                "<|im_start|>system\nPerform live ASR.<|im_end|>\n<|im_start|>assistant\n";
+            return common_tokenize(vocab, prompt, false, true);
+        }
         return {};
     }
-    const llama_vocab * vocab = llama_model_get_vocab(model);
     const llama_token bos = llama_vocab_bos(vocab);
     const common_chat_template tmpl(src, bos == LLAMA_TOKEN_NULL ? "" : common_token_to_piece(vocab, bos, true), "");
     jinja::context ctx(tmpl.source());

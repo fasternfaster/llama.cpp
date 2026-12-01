@@ -765,6 +765,21 @@ static projector_type projector_type_from_string(const std::string & str) {
     return PROJECTOR_TYPE_UNKNOWN;
 }
 
+// Projectors mtmd_audio_stream_init can run. Grow this only together with that switch.
+static bool mtmd_projector_supports_audio_stream(projector_type proj) {
+    switch (proj) {
+        case PROJECTOR_TYPE_VOXTRAL_RT:
+        case PROJECTOR_TYPE_LFM3A:
+        case PROJECTOR_TYPE_GEMMA4A:
+        case PROJECTOR_TYPE_HIGGS_AUDIO:
+        case PROJECTOR_TYPE_VIBEVOICE_ASR:
+        case PROJECTOR_TYPE_MOSHI:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct mtmd_image_size {
     int width;
     int height;
