@@ -636,7 +636,7 @@ static bool cbx_is_mtl(const mtmd_model & model) {
 // a stage of the mmproj that is a libllama text model: its layers are stored under a prefix, with the libllama names
 // libllama loads them from a synthetic GGUF: gdst holds the arch hparams, the tensor data is read from the mmproj file
 struct mtmd_owned_llama_source {
-    std::ifstream f;
+    mtmd_file_reader f;
     std::map<std::string, std::pair<size_t, size_t>> tensors; // name in the synthetic model -> offset and size in the mmproj
 };
 
@@ -685,7 +685,7 @@ static void mtmd_owned_llama_set_tensor_data(ggml_tensor * t, void * user_data) 
 static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_t device, gguf_context * gdst, const std::string & prefix, size_t & n_tensors) {
     ggml_context * meta = nullptr;
     gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta };
-    gguf_context_ptr gsrc(gguf_init_from_file(fname, gparams));
+    gguf_context_ptr gsrc(mtmd_gguf_init_from_file(fname, gparams));
     ggml_context_ptr meta_ptr(meta);
     if (!gsrc) {
         throw std::runtime_error(mtmd_format("failed to read %s", fname));
@@ -704,8 +704,7 @@ static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_
         src.tensors[t.name] = { gguf_get_data_offset(gsrc.get()) + gguf_get_tensor_offset(gsrc.get(), i), ggml_nbytes(&t) };
     }
     n_tensors = src.tensors.size();
-    src.f = open_ifstream_binary(fname);
-    if (!src.f) {
+    if (!src.f.open(fname)) {
         throw std::runtime_error(mtmd_format("failed to open %s", fname));
     }
 
@@ -783,7 +782,7 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     using g = mtmd_graph_voxcpm2_gen;
     ggml_context * meta = nullptr;
     gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta };
-    gguf_context_ptr gsrc(gguf_init_from_file(fname, gparams));
+    gguf_context_ptr gsrc(mtmd_gguf_init_from_file(fname, gparams));
     ggml_context_ptr meta_ptr(meta);
     if (!gsrc) {
         throw std::runtime_error(mtmd_format("failed to read %s", fname));
