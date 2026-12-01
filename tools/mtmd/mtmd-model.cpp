@@ -58,7 +58,7 @@ struct mtmd_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        ctx_gguf = gguf_context_ptr(mtmd_gguf_init_from_file(fname, params));
         if (!ctx_gguf.get()) {
             throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -1485,7 +1485,7 @@ struct mtmd_model_loader {
         std::vector<ggml_tensor *> tensors_to_load;
         std::vector<ggml_tensor *> host_rows_to_load;
 
-        auto fin = open_ifstream_binary(fname);
+        mtmd_file_reader fin(fname);
         if (!fin) {
             throw std::runtime_error(mtmd_format("%s: failed to open %s\n", __func__, fname.c_str()));
         }
