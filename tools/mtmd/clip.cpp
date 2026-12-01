@@ -13,9 +13,14 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -29,6 +34,100 @@
 #include <chrono>
 
 struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL};
+
+static FILE * clip_fopen_binary(const char * fname) {
+    if (!fname) {
+        return nullptr;
+    }
+#if !defined(_WIN32)
+    if (std::strncmp(fname, "fd:", 3) == 0) {
+        char * end = nullptr;
+        long raw_fd = std::strtol(fname + 3, &end, 10);
+        if (end == fname + 3 || (*end != '\0' && *end != ':') || raw_fd < 0) {
+            return nullptr;
+        }
+        int dup_fd = fcntl(static_cast<int>(raw_fd), F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) {
+            return nullptr;
+        }
+        if (lseek(dup_fd, 0, SEEK_SET) < 0) {
+            close(dup_fd);
+            return nullptr;
+        }
+        FILE * fp = fdopen(dup_fd, "rb");
+        if (!fp) {
+            close(dup_fd);
+        }
+        return fp;
+    }
+    return std::fopen(fname, "rb");
+#else
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, NULL, 0);
+    if (!wlen) {
+        return nullptr;
+    }
+    std::vector<wchar_t> wfname(wlen);
+    (void)MultiByteToWideChar(CP_UTF8, 0, fname, -1, wfname.data(), wlen);
+    return _wfopen(wfname.data(), L"rb");
+#endif
+}
+
+struct clip_file_reader {
+    FILE * fp = nullptr;
+    bool ok = false;
+
+    explicit clip_file_reader(const std::string & fname)
+        : fp(clip_fopen_binary(fname.c_str())), ok(fp != nullptr) {}
+
+    ~clip_file_reader() { close(); }
+
+    clip_file_reader(const clip_file_reader &) = delete;
+    clip_file_reader & operator=(const clip_file_reader &) = delete;
+
+    explicit operator bool() const { return fp != nullptr && ok; }
+
+    void clear() {
+        if (fp) {
+            std::clearerr(fp);
+            ok = true;
+        }
+    }
+
+    void seekg(std::streamoff off, std::ios_base::seekdir dir) {
+        if (!fp) {
+            ok = false;
+            return;
+        }
+        int whence = SEEK_SET;
+        if (dir == std::ios::cur) whence = SEEK_CUR;
+        else if (dir == std::ios::end) whence = SEEK_END;
+#if defined(_WIN32)
+        ok = (_fseeki64(fp, static_cast<__int64>(off), whence) == 0);
+#else
+        ok = (fseeko(fp, static_cast<off_t>(off), whence) == 0);
+#endif
+    }
+
+    void read(char * dst, std::streamsize n) {
+        if (!fp || n < 0) {
+            ok = false;
+            return;
+        }
+        if (n == 0) {
+            return;
+        }
+        size_t got = std::fread(dst, 1, static_cast<size_t>(n), fp);
+        ok = (got == static_cast<size_t>(n));
+    }
+
+    void close() {
+        if (fp) {
+            std::fclose(fp);
+            fp = nullptr;
+        }
+        ok = false;
+    }
+};
 
 //#define CLIP_DEBUG_FUNCTIONS
 
@@ -1302,7 +1401,15 @@ struct clip_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        if (std::strncmp(fname, "fd:", 3) == 0) {
+            FILE * fp = clip_fopen_binary(fname);
+            if (fp) {
+                ctx_gguf = gguf_context_ptr(gguf_init_from_file_ptr(fp, params));
+                std::fclose(fp);
+            }
+        } else {
+            ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        }
         if (!ctx_gguf.get()) {
             throw std::runtime_error(string_format("%s: failed to load CLIP model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -2492,7 +2599,7 @@ struct clip_model_loader {
         std::vector<ggml_tensor *> tensors_to_load;
         std::vector<ggml_tensor *> host_rows_to_load;
 
-        auto fin = open_ifstream_binary(fname);
+        clip_file_reader fin(fname);
         if (!fin) {
             throw std::runtime_error(string_format("%s: failed to open %s\n", __func__, fname.c_str()));
         }
