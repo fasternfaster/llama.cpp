@@ -23,6 +23,10 @@
 
 #include <algorithm>
 #include <cassert>
+#if defined(_POSIX_MAPPED_FILES)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
@@ -2225,6 +2229,41 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+
+#if defined(_POSIX_MAPPED_FILES)
+    // LLAMA_MMAP_RANDOM marks the whole mapping MADV_RANDOM so the Engram shard
+    // and the pages copied onto HTP are not kept. That also drops the CPU expert
+    // rows between tokens. Those host ranges go back to normal advice.
+    if (const char * env_mmap_random = getenv("LLAMA_MMAP_RANDOM");
+            env_mmap_random != nullptr && env_mmap_random[0] != '\0' && std::strcmp(env_mmap_random, "0") != 0) {
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        int n_kept = 0;
+        for (auto & [ctx, bufs] : ctx_bufs) {
+            GGML_UNUSED(bufs);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->data == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+                    continue;
+                }
+                const char * name = ggml_get_name(t);
+                if (name == nullptr || std::strstr(name, "ffn_") == nullptr || std::strstr(name, "exps") == nullptr) {
+                    continue;
+                }
+                const size_t nbytes = ggml_nbytes(t);
+                if (nbytes == 0 || page == 0) {
+                    continue;
+                }
+                const uintptr_t start = reinterpret_cast<uintptr_t>(t->data) & ~(static_cast<uintptr_t>(page) - 1);
+                const uintptr_t end = (reinterpret_cast<uintptr_t>(t->data) + nbytes + page - 1) & ~(static_cast<uintptr_t>(page) - 1);
+                if (posix_madvise(reinterpret_cast<void *>(start), end - start, POSIX_MADV_NORMAL) == 0) {
+                    n_kept++;
+                }
+            }
+        }
+        if (n_kept > 0) {
+            LLAMA_LOG_INFO("%s: CPU expert tensors cacheable again: %d\n", __func__, n_kept);
+        }
+    }
+#endif
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {

@@ -19,6 +19,28 @@ static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
 
+// Routed expert weights. Lazy mode on keeps these on the mmap instead of prefetching them:
+// the MoE cache copies one selected expert at a time. Same names as the host buft override.
+static bool is_moe_expert_weight(const std::string & name) {
+    static const char * const keys[] = {
+        "ffn_up_exps.weight",
+        "ffn_down_exps.weight",
+        "ffn_gate_exps.weight",
+        "ffn_gate_up_exps.weight",
+        "ffn_up_chexps.weight",
+        "ffn_down_chexps.weight",
+        "ffn_gate_chexps.weight",
+        "ffn_gate_up_chexps.weight",
+    };
+    for (const char * key : keys) {
+        const size_t n = std::strlen(key);
+        if (name.size() >= n && name.compare(name.size() - n, n, key) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
         case GGUF_FILE_VERSION_V1: return "GGUF V1 (support until nov 2023)";
@@ -546,7 +568,8 @@ llama_model_loader::llama_model_loader(
         void * set_tensor_data_ud,
         const std::string & fname,
         std::vector<std::string> & splits,
-        FILE * file,
+        FILE ** file_ptrs,
+        size_t n_file_ptrs,
         llama_load_mode load_mode,
         bool check_tensors,
         bool no_alloc,
@@ -765,42 +788,95 @@ llama_model_loader::llama_model_loader(
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
-    } else if (file != nullptr) {
-        struct ggml_context * ctx = NULL;
-        struct gguf_init_params params = {
-            /*.no_alloc = */ true,
-            /*.ctx      = */ &ctx,
-        };
-
-        metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
-        metadata = metadata_ptr.get();
-        if (metadata == nullptr) {
-            throw std::runtime_error(format("%s: failed to load model from file pointer", __func__));
+    } else if (n_file_ptrs > 0) {
+        if (file_ptrs == nullptr) {
+            throw std::runtime_error(format("%s: file pointer list is null", __func__));
         }
 
         // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
         const size_t tensor_align = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
-        if (use_mmap && gguf_get_data_offset(metadata) % tensor_align != 0) {
-            throw std::runtime_error(format("%s: GGUF data section at file offset %zu is not %zu byte aligned, cannot mmap",
-                __func__, gguf_get_data_offset(metadata), tensor_align));
-        }
+        const char * where = __func__;
 
-        get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
-        llm_kv = LLM_KV(llm_arch_from_string(arch_name));
-
-        files.emplace_back(new llama_file(file));
-        contexts.emplace_back(ctx);
-
-        // Save tensors data offset info of the main file.
-        for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
-            std::string tensor_name = std::string(cur->name);
-            // make sure there is no duplicated tensor names
-            if (weights_map.find(tensor_name) != weights_map.end()) {
-                throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
+        // gguf_init reads the FILE; llama_file then rewinds it. The caller keeps each FILE.
+        auto ingest = [&](FILE * fp, size_t ordinal, bool primary) {
+            if (fp == nullptr) {
+                throw std::runtime_error(format("%s: files[%zu] is null", where, ordinal));
             }
-            n_elements += ggml_nelements(cur);
-            n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+            struct ggml_context * ctx = nullptr;
+            struct gguf_init_params params = {
+                /*.no_alloc = */ true,
+                /*.ctx      = */ &ctx,
+            };
+            gguf_context_ptr ctx_gguf { gguf_init_from_file_ptr(fp, params) };
+            if (!ctx_gguf) {
+                throw std::runtime_error(format("%s: failed to load GGUF from file pointer %zu", where, ordinal));
+            }
+            if (use_mmap && gguf_get_data_offset(ctx_gguf.get()) % tensor_align != 0) {
+                throw std::runtime_error(format("%s: GGUF data section at file offset %zu is not %zu byte aligned, cannot mmap",
+                    where, gguf_get_data_offset(ctx_gguf.get()), tensor_align));
+            }
+
+            if (primary) {
+                metadata_ptr = std::move(ctx_gguf);
+                metadata = metadata_ptr.get();
+                get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
+                llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+            } else {
+                const std::string kv_split_no = llm_kv(LLM_KV_SPLIT_NO);
+                const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
+                if (kid < 0) {
+                    throw std::runtime_error(format("missing key %s in GGUF split file pointer %zu", kv_split_no.c_str(), ordinal));
+                }
+                if (gguf_get_kv_type(ctx_gguf.get(), kid) != GGUF_TYPE_UINT16) {
+                    throw std::runtime_error(format("invalid type for %s in GGUF split file pointer %zu", kv_split_no.c_str(), ordinal));
+                }
+                const uint16_t idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
+                if (idx_gguf != ordinal) {
+                    throw std::runtime_error(format("invalid split file idx: %d (file pointer %zu), expected %zu", idx_gguf, ordinal, ordinal));
+                }
+                LLAMA_LOG_INFO("%s: loading GGUF split %zu from file pointer\n", where, ordinal);
+            }
+
+            const struct gguf_context * shard_meta = primary ? metadata : ctx_gguf.get();
+            ggml_context_ptr ctx_owner(ctx);
+            files.emplace_back(new llama_file(fp));
+            contexts.emplace_back(std::move(ctx_owner));
+            const uint16_t file_idx = files.size() - 1;
+            for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                const std::string tensor_name = cur->name;
+                if (weights_map.find(tensor_name) != weights_map.end()) {
+                    throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
+                }
+                n_elements += ggml_nelements(cur);
+                n_bytes    += ggml_nbytes(cur);
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, shard_meta, cur));
+            }
+        };
+
+        ingest(file_ptrs[0], 0, true);
+
+        uint16_t n_split = 0;
+        get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
+        if (n_split > 1) {
+            uint16_t idx = 0;
+            get_key(llm_kv(LLM_KV_SPLIT_NO), idx);
+            if (idx != 0) {
+                throw std::runtime_error(format("illegal split file idx: %d, model must be loaded with the first split", idx));
+            }
+            if (n_file_ptrs != n_split) {
+                throw std::runtime_error(format("split model has %d parts but %zu file pointer(s) were provided", n_split, n_file_ptrs));
+            }
+            for (size_t i = 1; i < n_file_ptrs; ++i) {
+                ingest(file_ptrs[i], i, false);
+            }
+            int declared_tensors = 0;
+            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, true);
+            if (declared_tensors != (int) weights_map.size()) {
+                throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", declared_tensors, weights_map.size()));
+            }
+            LLAMA_LOG_INFO("%s: additional %zu GGUF file pointer(s) loaded.\n", where, n_file_ptrs - 1);
+        } else if (n_file_ptrs != 1) {
+            throw std::runtime_error(format("model is not split but %zu file pointers were provided", n_file_ptrs));
         }
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
@@ -812,8 +888,11 @@ llama_model_loader::llama_model_loader(
 
     fver = (enum llama_fver) gguf_get_version(metadata);
 
+    const std::string from = fname.empty()
+        ? (n_file_ptrs > 1 ? format("(file*)x%zu", n_file_ptrs) : std::string("(file*)"))
+        : fname;
     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
-            __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), llama_file_version_name(fver));
+            __func__, n_kv, n_tensors, from.c_str(), llama_file_version_name(fver));
 
     // determine file type based on the number of tensors for each quantization and print meta data
     // TODO: make optional
@@ -1504,7 +1583,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    // Expert weights are not flagged by the arch. Lazy mode on (MoE streaming) records them
+    // anyway, so mmap advises MADV_RANDOM and does not WILLNEED the whole tensor. The MoE
+    // cache still reads a selected expert from that mapping. Off, or auto under 4 GiB, is unchanged.
+    const bool stream_expert = lazy.mode == LLAMA_LAZY_MODE_ON && is_moe_expert_weight(tn.str());
+    if ((flags & TENSOR_READ_LAZY) || stream_expert) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }

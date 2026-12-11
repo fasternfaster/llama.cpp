@@ -189,7 +189,8 @@ struct llama_model_loader {
         void * set_tensor_data_ud,
         const std::string & fname,
         std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
-        FILE * file,
+        FILE ** file_ptrs,                 // split parts in order when there is no path; null when loading by path
+        size_t n_file_ptrs,
         llama_load_mode load_mode,
         bool check_tensors,
         bool no_alloc,

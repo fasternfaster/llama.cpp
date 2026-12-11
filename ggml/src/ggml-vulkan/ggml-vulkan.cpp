@@ -1325,6 +1325,10 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         // Disable subgroup use due to performance issues when enforcing subgroup sizes
         result.subgroup_size = 32;
         result.disable_subgroups = true;
+    } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        // Adreno subgroup reductions are wrong. SubGroupSize 0 selects the shared-memory row reduction.
+        result.subgroup_size = device->subgroup_size;
+        result.disable_subgroups = true;
     } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
                device->subgroup_size_control && device->subgroup_min_size <= 32) {
         result.subgroup_size = n_rows < 4 ? 32 : device->subgroup_size;
@@ -1419,10 +1423,17 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.shmem_staging = 0;
     }
 
-    // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
-    // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
-    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
-        result.block_rows = std::min(result.block_rows, 8u);
+    // Adreno subgroupShuffleXor is wrong after the masked-column continue in this shader.
+    // d_split 1 removes that reduction. One subgroup-sized workgroup owns one column each.
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        result.d_split = 1;
+        result.row_split = 1;
+        result.disable_subgroups = true;
+        result.block_cols = 64;
+        result.workgroup_size = 64;
+        if (hsk > 128 || hsv > 128) {
+            result.block_rows = std::min(result.block_rows, 4u);
+        }
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
@@ -4079,8 +4090,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #define BF16_DMMV_SHADERS(NAME, REDUC) (device->bf16_native ? NAME ## _native[REDUC] : NAME[REDUC])
 
     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
-        const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
-        const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
+        uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
+        uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
+        // Adreno 830 rejects or hangs dequant mat-vec shaders when the BLOCK_SIZE spec
+        // constant is >= 32. Decode uses these shaders; prefill uses the matmul shaders.
+        // 16 is the largest power of two under that limit, which the shared-memory
+        // reduction requires.
+        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+            if (wg_size_subgroup >= 32) {
+                wg_size_subgroup = 16;
+            }
+            if (wg_size_subgroup16 >= 32) {
+                wg_size_subgroup16 = 16;
+            }
+        }
 
         const shader_reduction_mode reduc = (use_subgroups && w == DMMV_WG_SIZE_SUBGROUP) ? SHADER_REDUCTION_MODE_SUBGROUP :
                                             (use_subgroups && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
@@ -4223,7 +4246,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         if (device->integer_dot_product) {
             const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
-            const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
+            uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
+            if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && wg_size_subgroup_int >= 32) {
+                wg_size_subgroup_int = 16;
+            }
 
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q2_0], arr_dmmv_id_q2_0_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(2*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(2*rm_kq_int)}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q4_0], arr_dmmv_id_q4_0_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
@@ -4437,7 +4463,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
 
-    if (device->subgroup_clustered && device->subgroup_require_full_support) {
+    // Clustered add is subgroup arithmetic. Adreno returns wrong sums, so use the shared-memory quantize.
+    if (device->subgroup_arithmetic && device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_len : quantize_q8_1_bf16_x4_subgroup_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_data : quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {
@@ -5193,7 +5220,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     // The prefill shader spills and is slower than the per-token shader on Intel.
+    // Its butterfly is subgroupShuffleXor. When subgroup arithmetic is off (Adreno),
+    // the per-token shader's shared-memory reduction scans the same tokens.
     if (device->vendor_id != VK_VENDOR_ID_INTEL &&
+        device->subgroup_arithmetic &&
         device->subgroup_shuffle && device->subgroup_require_full_support &&
         device->subgroup_size >= GGML_VK_SSM_PREFILL_LPR &&
         device->properties.limits.maxComputeWorkGroupInvocations >= GGML_VK_SSM_PREFILL_WG_SIZE &&
@@ -11534,7 +11564,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (N <= 8 && gqa_group > 1 &&
+    // Adreno hangs in the GQA-folded decode shader (one query, qk_ratio heads).
+    if (ctx->device->vendor_id != VK_VENDOR_ID_QUALCOMM &&
+        N <= 8 && gqa_group > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
         // Retuning can shrink the tile to fit in shared memory.
@@ -19006,6 +19038,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions && !ctx->device->device_lost) {
+            ctx->device->diag_cgraph = cgraph;
+            ctx->device->diag_prev_start = start;
+            ctx->device->diag_prev_end = end;
             try {
                 auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
                 if (res != vk::Result::eSuccess) {
@@ -20237,6 +20272,25 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         return false;
     }
 
+    // Adreno subgroup shuffles and unrolled fixed-count loops are wrong. These ops
+    // still run those paths. Quantized matmul is refused below for the same reason.
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        switch (op->op) {
+            case GGML_OP_FLASH_ATTN_EXT:
+            case GGML_OP_GATED_DELTA_NET:
+            case GGML_OP_SSM_SCAN:
+            case GGML_OP_SSM_CONV:
+            case GGML_OP_RMS_NORM:
+            case GGML_OP_SOFT_MAX:
+            case GGML_OP_ROPE:
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+                return false;
+            default:
+                break;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -20286,6 +20340,37 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 ggml_type src0_type = op->src[0]->type;
+                // Adreno miscompiles the unrolled dequant matmul. The same class of loop is
+                // already disabled for RMS. IQ types are the experts and the output projection.
+                // K-quants and Q8_0 are the dense trunk. The CPU kernels produced real text.
+                // The MoE cache skips itself when the device cannot run the expert matmul.
+                if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+                    switch (src0_type) {
+                        case GGML_TYPE_Q2_K:
+                        case GGML_TYPE_Q3_K:
+                        case GGML_TYPE_Q4_0:
+                        case GGML_TYPE_Q4_1:
+                        case GGML_TYPE_Q4_K:
+                        case GGML_TYPE_Q5_0:
+                        case GGML_TYPE_Q5_1:
+                        case GGML_TYPE_Q5_K:
+                        case GGML_TYPE_Q6_K:
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_BF16:
+                        case GGML_TYPE_IQ1_S:
+                        case GGML_TYPE_IQ1_M:
+                        case GGML_TYPE_IQ2_XXS:
+                        case GGML_TYPE_IQ2_XS:
+                        case GGML_TYPE_IQ2_S:
+                        case GGML_TYPE_IQ3_XXS:
+                        case GGML_TYPE_IQ3_S:
+                        case GGML_TYPE_IQ4_NL:
+                        case GGML_TYPE_IQ4_XS:
+                            return false;
+                        default:
+                            break;
+                    }
+                }
                 // matmul paths bind these at their raw offset
                 for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{op->src[0], op->src[1], ggml_get_src_scale(op, 0)}) {
                     if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {

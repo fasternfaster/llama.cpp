@@ -40,6 +40,15 @@ struct work_queue_s {
     unsigned int      n_workers;
 };
 
+// VTCM and the DMA pipe fault with TLBMISS unless this thread holds HVX.
+// Workers drop the context while idle, so every job locks it again.
+static void hvx_lock(void) {
+    int err = qurt_hvx_lock(QURT_HVX_MODE_128B);
+    if (err != 0) {
+        FARF(ERROR, "work-queue: qurt_hvx_lock failed %d", err);
+    }
+}
+
 static void work_queue_thread(void * context) {
     worker_context_t * me = (worker_context_t *) context;
     work_queue_t       q  = me->queue;
@@ -65,6 +74,7 @@ static void work_queue_thread(void * context) {
 
         unsigned int n = seqn & 0xffu;
         if (id < n) {
+            hvx_lock();
             q->func(&me->th, n, id, q->data);
         }
 
@@ -80,7 +90,9 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
     }
 
     if (n == 1) {
+        hvx_lock();
         func(&q->context[0].th, 1, 0, data);
+        qurt_hvx_unlock();
         return true;
     }
 
@@ -101,7 +113,9 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
     atomic_store_explicit(&q->seqn, (++q->last_seqn << 8) | (n & 0xffu), memory_order_release);
 
     // main thread runs job #0
+    hvx_lock();
     func(&q->context[0].th, n, 0, data);
+    qurt_hvx_unlock();
 
     while (atomic_load_explicit(&q->barrier, memory_order_relaxed) > 0) {
         hex_pause();
