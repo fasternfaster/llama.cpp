@@ -549,6 +549,15 @@ extern "C" {
                                    FILE * file,
               struct llama_model_params   params);
 
+    // Load a split model from open FILE pointers, one per GGUF part, in split order.
+    // files[0] is split.no 0. A single file is llama_model_load_from_file_ptr.
+    // The caller keeps each FILE and may fclose it after this returns; mmap stays valid.
+    // Each GGUF data section must be aligned to the CPU tensor alignment (32 bytes) to mmap.
+    LLAMA_API struct llama_model * llama_model_load_from_file_ptrs(
+                                  FILE ** files,
+                                 size_t   n_files,
+              struct llama_model_params   params);
+
     // Load a model from multiple splits (support custom naming scheme)
     // The paths must be in the correct order
     LLAMA_API struct llama_model * llama_model_load_from_splits(

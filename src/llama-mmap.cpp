@@ -709,9 +709,18 @@ struct llama_mmap::impl {
         size = file->size();
         int fd = file->file_id();
         int flags = MAP_SHARED;
-        if (numa) { prefetch = 0; }
+        // LLAMA_MMAP_RANDOM=1: the Compact Engram shard is 10.73 GiB. Sequential
+        // readahead faults it into a 12 GB phone. Random advice leaves it on UFS.
+        const char * env_mmap_random = getenv("LLAMA_MMAP_RANDOM");
+        const bool mmap_random = env_mmap_random != nullptr && env_mmap_random[0] != '\0' && std::strcmp(env_mmap_random, "0") != 0;
+        if (numa || mmap_random) { prefetch = 0; }
 #ifdef __linux__
-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+        if (mmap_random) {
+            if (posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM)) {
+                LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_RANDOM) failed: %s\n",
+                        strerror(errno));
+            }
+        } else if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }
@@ -744,7 +753,7 @@ struct llama_mmap::impl {
         for (const auto & range : lazy_ranges) {
             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
         }
-        if (numa) {
+        if (numa || mmap_random) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
                         strerror(errno));
