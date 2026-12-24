@@ -74,9 +74,23 @@ void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, const ggml
     const cl_int dim = ((const int32_t *) dst->op_params)[0];
     GGML_ASSERT(dim >= 0 && dim <= 3);
 
-    int nth = MIN(64, ne0);
-
     const size_t ts = ggml_type_size(dst->type);
+    if (dim == 0 && ne1 == 1 && ne2 == 1 && ne3 == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const size_t bytes0 = (size_t)ne00 * ts;
+        const size_t bytes1 = (size_t)(ne0 - ne00) * ts;
+        if (bytes0 > 0) {
+            CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, extra0->data_device, extrad->data_device,
+                                         offset0, offsetd, bytes0, 0, NULL, NULL));
+        }
+        if (bytes1 > 0) {
+            CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, extra1->data_device, extrad->data_device,
+                                         offset1, offsetd + bytes0, bytes1, 0, NULL, NULL));
+        }
+        return;
+    }
+
+    int nth = MIN(64, ne0);
     // the pack kernel copies 4-byte elements, so it is only valid for those.
     const bool concat_pack = (dim == 0 && ne0 < 32 && ts == 4);
     cl_kernel kernel;

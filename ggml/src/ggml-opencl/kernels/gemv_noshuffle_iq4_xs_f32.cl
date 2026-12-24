@@ -1,4 +1,12 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+
+#ifdef cl_qcom_reqd_sub_group_size
+#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
+#define REQD_SUBGROUP_SIZE_64 __attribute__((qcom_reqd_sub_group_size("half")))
+#else
+#define REQD_SUBGROUP_SIZE_64
+#endif
 
 #define QK_K 256
 
@@ -11,6 +19,7 @@ inline float4 iq4_xs_vals(ushort q) {
                     (char)iq4_xs_code((q >> 8) & 15), (char)iq4_xs_code(q >> 12));
 }
 
+REQD_SUBGROUP_SIZE_64
 kernel void kernel_gemv_noshuffle_iq4_xs_f32(
         global const ushort * src0_qs,
         global const uint * src0_sl,
@@ -37,11 +46,14 @@ kernel void kernel_gemv_noshuffle_iq4_xs_f32(
     const uint row = j << 1;
     global const float * y = src1 + (ulong)col * (uint)ne10;
 
+    local float4 y_tile[IQ4_XS_MV_NSG][64];
     float sum0 = 0.0f, sum1 = 0.0f;
-    if (j < mh) {
-        global const uint * qs = (global const uint *)src0_qs;
-        global const uint * sh = (global const uint *)src0_sh;
-        for (uint ib = sgi; ib < (uint)ne00/QK_K; ib += IQ4_XS_MV_NSG) {
+    global const uint * qs = (global const uint *)src0_qs;
+    global const uint * sh = (global const uint *)src0_sh;
+    for (uint ib = sgi; ib < (uint)ne00/QK_K; ib += IQ4_XS_MV_NSG) {
+        y_tile[sgi][lid] = vload4(ib * 64u + lid, y);
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        if (j < mh) {
             const uint base = j + ib*mh;
             const uint2 sl = vload2(base, src0_sl);
             const uint shp = sh[base];
@@ -54,7 +66,7 @@ kernel void kernel_gemv_noshuffle_iq4_xs_f32(
                 for (uint u = 0; u < 8; ++u) {
                     const uint group = ib*64 + sb*8 + u;
                     const uint q = qs[j + group*mh];
-                    const float4 yv = vload4(group, y);
+                    const float4 yv = y_tile[sgi][sb*8 + u];
                     a0 += dot(yv, iq4_xs_vals((ushort)q));
                     a1 += dot(yv, iq4_xs_vals((ushort)(q >> 16)));
                 }
@@ -64,6 +76,7 @@ kernel void kernel_gemv_noshuffle_iq4_xs_f32(
             sum0 += (float)d.s0*acc0;
             sum1 += (float)d.s1*acc1;
         }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
     }
 
 #if IQ4_XS_MV_NSG > 1
