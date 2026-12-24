@@ -1028,10 +1028,6 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     cl_command_queue_properties command_queue_props = 0;
 #ifdef GGML_OPENCL_PROFILING
     command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
-#else
-    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
-        command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
-    }
 #endif
     backend_ctx->queue = nullptr;
 #ifdef CL_VERSION_2_0
@@ -1664,10 +1660,6 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     int yields = 0;
     int64_t max_op_us = 0;
     const char * max_op_name = "";
-    if (cgraph->n_nodes > 2000 && ++backend_ctx->profile_large_graph_seen == 5) {
-        backend_ctx->profile_this_graph = true;
-        backend_ctx->one_shot_prof.clear();
-    }
     auto maybe_flush_adreno = [&](const char * op_name) {
         if (backend_ctx->gpu_family != GPU_FAMILY::ADRENO) {
             return;
@@ -1872,46 +1864,6 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
         GGML_ASSERT(ok);
         maybe_flush_adreno(ggml_op_name(node->op));
-    }
-
-    if (backend_ctx->profile_this_graph) {
-        clFinish(backend_ctx->queue);
-        const double wall_ms = (ggml_time_us() - graph_start_us) / 1000.0;
-        struct Agg { int count = 0; uint64_t ns = 0; };
-        std::map<std::pair<int, int>, Agg> agg;
-        uint64_t total_ns = 0;
-        const size_t n_evt = backend_ctx->one_shot_prof.size();
-        for (const auto & p : backend_ctx->one_shot_prof) {
-            cl_ulong t0 = 0, t1 = 0;
-            if (p.evt != nullptr) {
-                if (clGetEventProfilingInfo(p.evt, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, nullptr) == CL_SUCCESS &&
-                    clGetEventProfilingInfo(p.evt, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, nullptr) == CL_SUCCESS &&
-                    t1 >= t0) {
-                    const uint64_t dt = (uint64_t)(t1 - t0);
-                    total_ns += dt;
-                    auto & a = agg[{ p.op, p.src0_type }];
-                    a.count++;
-                    a.ns += dt;
-                }
-                clReleaseEvent(p.evt);
-            }
-        }
-        std::vector<std::pair<std::pair<int, int>, Agg>> sorted(agg.begin(), agg.end());
-        std::sort(sorted.begin(), sorted.end(), [](const auto & x, const auto & y) { return x.second.ns > y.second.ns; });
-        GGML_LOG_INFO("OPENCL_PROF nodes=%d dispatches=%zu wall_ms=%.2f gpu_ms=%.2f gap_ms=%.2f\n",
-                      cgraph->n_nodes, n_evt, wall_ms, total_ns / 1e6, wall_ms - total_ns / 1e6);
-        const size_t lim = std::min<size_t>(sorted.size(), 15);
-        for (size_t k = 0; k < lim; ++k) {
-            const int op_id = sorted[k].first.first;
-            const int ty_id = sorted[k].first.second;
-            const char * op_name = op_id >= 0 ? ggml_op_name((ggml_op) op_id) : "?";
-            const char * ty_name = ty_id >= 0 ? ggml_type_name((ggml_type) ty_id) : "?";
-            GGML_LOG_INFO("OPENCL_PROF #%zu op=%s src0=%s count=%d gpu_ms=%.2f (%.1f%%)\n",
-                          k + 1, op_name, ty_name, sorted[k].second.count, sorted[k].second.ns / 1e6,
-                          total_ns ? (100.0 * sorted[k].second.ns / total_ns) : 0.0);
-        }
-        backend_ctx->one_shot_prof.clear();
-        backend_ctx->profile_this_graph = false;
     }
 
     if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {

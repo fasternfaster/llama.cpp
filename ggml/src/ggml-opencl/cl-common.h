@@ -931,24 +931,10 @@ struct ggml_backend_opencl_context {
             flush_profiling_batch();
         }
 #else
-        if (profile_this_graph) {
-            cl_event evt = nullptr;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
-            one_shot_prof.push_back({ evt, tensor ? (int) tensor->op : -1, (tensor && tensor->src[0]) ? (int) tensor->src[0]->type : -1 });
-        } else {
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
-        }
+        GGML_UNUSED(tensor);
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
 #endif
     }
-
-    bool profile_this_graph = false;
-    int  profile_large_graph_seen = 0;
-    struct OneShotProf {
-        cl_event evt;
-        int op;
-        int src0_type;
-    };
-    std::vector<OneShotProf> one_shot_prof;
 
     const void * get_adreno_bin_kernel(const std::string &kernel_name, size_t *bin_size) const {
         if (!get_adreno_bin_kernel_func) {
