@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -176,17 +177,172 @@ ggml_tensor * llama_model_dory2::graph::build_condition(float progress, float bu
     return build_linear(model.cond_down, ggml_silu(ctx0, cur));
 }
 
+void llama_model_dory2::ensure_cond_cache() const {
+    std::call_once(cond_cache_once, [&]() {
+        if (!entry_norm || !entry_norm->buffer || !state_alpha || !state_alpha->buffer) {
+            return;
+        }
+        const auto read_f32 = [](const ggml_tensor * t) -> std::vector<float> {
+            const int64_t n = ggml_nelements(t);
+            std::vector<float> out(n);
+            const size_t nbytes = ggml_nbytes(t);
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(t, out.data(), 0, nbytes);
+                return out;
+            }
+            std::vector<uint8_t> raw(nbytes);
+            ggml_backend_tensor_get(t, raw.data(), 0, nbytes);
+            const ggml_type_traits * traits = ggml_get_type_traits(t->type);
+            GGML_ASSERT(traits && traits->to_float);
+            const int64_t ne0 = t->ne[0];
+            const int64_t nrows = n / ne0;
+            const size_t row_bytes = ggml_row_size(t->type, ne0);
+            for (int64_t r = 0; r < nrows; ++r) {
+                traits->to_float(raw.data() + r * row_bytes, out.data() + r * ne0, ne0);
+            }
+            return out;
+        };
+        const auto eval_linear = [&](const linear & l, const std::vector<float> & x, float add_bias = 0.0f) -> std::vector<float> {
+            const int64_t in = l.weight->ne[0];
+            const int64_t out = l.weight->ne[1];
+            GGML_ASSERT((int64_t) x.size() == in);
+            const std::vector<float> w = read_f32(l.weight);
+            const std::vector<float> b = read_f32(l.bias);
+            std::vector<float> y(out);
+            for (int64_t j = 0; j < out; ++j) {
+                const float * wrow = w.data() + j * in;
+                float sum = b[j] + add_bias;
+                for (int64_t i = 0; i < in; ++i) {
+                    sum += wrow[i] * x[i];
+                }
+                y[j] = sum;
+            }
+            return y;
+        };
+
+        const int half = n_cond / 2;
+        std::vector<float> freq(half);
+        for (int i = 0; i < half; ++i) {
+            freq[i] = expf(float(i) * (-logf(100.0f) / float(half)));
+        }
+        const auto embed = [&](float value) -> std::vector<float> {
+            std::vector<float> e(n_cond);
+            for (int i = 0; i < half; ++i) {
+                const float a = 100.0f * value * freq[i];
+                e[i] = cosf(a);
+                e[half + i] = sinf(a);
+            }
+            return e;
+        };
+
+        const float budget = float(std::min(n_loops, max_loops)) / float(max_loops);
+        const std::vector<float> e_budget = embed(budget);
+        std::vector<std::vector<float>> cond_vecs(n_loops);
+        for (uint32_t k = 0; k < n_loops; ++k) {
+            std::vector<float> e_prog = embed(float(k + 1) / float(n_loops));
+            std::vector<float> in(2 * n_cond);
+            std::copy(e_prog.begin(), e_prog.end(), in.begin());
+            std::copy(e_budget.begin(), e_budget.end(), in.begin() + n_cond);
+            std::vector<float> h = eval_linear(cond_up, in);
+            for (float & v : h) {
+                v = v / (1.0f + expf(-v));
+            }
+            cond_vecs[k] = eval_linear(cond_down, h);
+        }
+
+        const int n_layer_all = hparams.n_layer_all;
+        const size_t n_tensors = 1 + n_loops * 4 + (size_t) n_layer_all * 4;
+        struct ggml_init_params ip = {
+            /* .mem_size   = */ ggml_tensor_overhead() * n_tensors,
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        cond_cache_ctx.reset(ggml_init(ip));
+        if (!cond_cache_ctx) {
+            return;
+        }
+
+        struct upload_item {
+            ggml_tensor * t;
+            std::vector<float> data;
+        };
+        std::vector<upload_item> uploads;
+        const auto add_vec = [&](std::vector<float> data) -> ggml_tensor * {
+            ggml_tensor * t = ggml_new_tensor_1d(cond_cache_ctx.get(), GGML_TYPE_F32, data.size());
+            uploads.push_back({ t, std::move(data) });
+            return t;
+        };
+
+        std::vector<float> alpha_vec = read_f32(state_alpha);
+        for (float & x : alpha_vec) {
+            x = x > 20.0f ? x : logf(1.0f + expf(x));
+        }
+        cached_alpha = add_vec(std::move(alpha_vec));
+
+        cached_entry_scale.assign(n_loops, nullptr);
+        cached_entry_beta.assign(n_loops, nullptr);
+        cached_input_mix.assign(n_loops, nullptr);
+        cached_exit_gate.assign(n_loops, nullptr);
+        for (uint32_t k = 0; k < n_loops; ++k) {
+            if (k > 0) {
+                cached_entry_scale[k] = add_vec(eval_linear(entry_gamma, cond_vecs[k], 1.0f));
+                cached_entry_beta[k]  = add_vec(eval_linear(entry_beta,  cond_vecs[k]));
+                if (input_mixing) {
+                    cached_input_mix[k] = add_vec(eval_linear(input_mix, cond_vecs[k]));
+                }
+            }
+            cached_exit_gate[k] = add_vec(eval_linear(exit_gate, cond_vecs[k], k == 0 ? 1.0f : 0.0f));
+        }
+
+        cached_layer_cond.resize(n_layer_all);
+        for (int il = (int) n_input; il < n_layer_all; ++il) {
+            const uint32_t k = (uint32_t) il < n_input + n_recurrent * n_loops
+                ? (uint32_t(il) - n_input) / n_recurrent
+                : n_loops - 1;
+            auto & cc = cached_layer_cond[il];
+            const auto & lc = cond[il];
+            cc.scale = add_vec(eval_linear(lc.gamma, cond_vecs[k], 1.0f));
+            cc.beta  = add_vec(eval_linear(lc.beta,  cond_vecs[k]));
+            cc.gate  = add_vec(eval_linear(lc.gate,  cond_vecs[k], 1.0f));
+            if (lc.adapter_down) {
+                cc.adapter_gate = add_vec(eval_linear(lc.adapter_gate, cond_vecs[k]));
+            }
+        }
+
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(entry_norm->buffer);
+        cond_cache_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(cond_cache_ctx.get(), buft));
+        if (!cond_cache_buf) {
+            cond_cache_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(cond_cache_ctx.get(), ggml_backend_cpu_buffer_type()));
+        }
+        if (!cond_cache_buf) {
+            cached_alpha = nullptr;
+            return;
+        }
+        ggml_backend_buffer_set_usage(cond_cache_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (const auto & item : uploads) {
+            ggml_backend_tensor_set(item.t, item.data.data(), 0, item.data.size() * sizeof(float));
+        }
+    });
+}
+
 llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     auto * cur = build_inp_embd(model.tok_embd);
     auto * out_ids = build_inp_out_ids();
     auto * inp = build_inp_mem_hybrid();
+    const bool use_cache = !loras || loras->empty();
+    if (use_cache) {
+        model.ensure_cond_cache();
+    }
+    const bool has_cache = use_cache && model.cached_alpha != nullptr;
     const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
     std::vector<ggml_tensor *> conditions;
-    for (uint32_t k = 0; k < model.n_loops; ++k) {
-        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
+    if (!has_cache) {
+        for (uint32_t k = 0; k < model.n_loops; ++k) {
+            conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
+        }
     }
-    auto * alpha = ggml_softplus(ctx0, model.state_alpha);
+    auto * alpha = has_cache ? model.cached_alpha : ggml_softplus(ctx0, model.state_alpha);
     int il = 0;
     for (uint32_t i = 0; i < model.n_input; ++i) {
         cur = build_layer(inp, cur, nullptr, il++);
@@ -194,15 +350,17 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
     auto * input_h = cur;
     auto * state = cur;
     for (uint32_t k = 0; k < model.n_loops; ++k) {
-        auto * c = conditions[k];
+        auto * c = has_cache ? model.cached_alpha : conditions[k];
         auto * loop_input = ggml_add(ctx0, state, input_h);
         cur = loop_input;
         if (k > 0) {
-            auto * scale = ggml_scale_bias(ctx0, build_linear(model.entry_gamma, c), 1.0f, 1.0f);
+            auto * scale = has_cache ? model.cached_entry_scale[k] : ggml_scale_bias(ctx0, build_linear(model.entry_gamma, c), 1.0f, 1.0f);
+            auto * ebeta = has_cache ? model.cached_entry_beta[k]  : build_linear(model.entry_beta, c);
             cur = build_norm(cur, model.entry_norm, nullptr, LLM_NORM_RMS, il);
-            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(model.entry_beta, c));
+            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), ebeta);
             if (model.input_mixing) {
-                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, input_h, build_linear(model.input_mix, c)));
+                auto * imix = has_cache ? model.cached_input_mix[k] : build_linear(model.input_mix, c);
+                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, input_h, imix));
             }
         }
         for (uint32_t i = 0; i < model.n_recurrent; ++i) {
@@ -210,12 +368,13 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
         }
         auto * beta = ggml_mul(ctx0, ggml_sigmoid(ctx0, build_linear(model.state_update, loop_input)), alpha);
         auto * new_state = ggml_add(ctx0, state, ggml_mul(ctx0, beta, ggml_sub(ctx0, cur, state)));
-        auto * gate = ggml_scale_bias(ctx0, build_linear(model.exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f);
+        auto * gate = has_cache ? model.cached_exit_gate[k] : ggml_scale_bias(ctx0, build_linear(model.exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f);
         state = ggml_add(ctx0, state, ggml_mul(ctx0, ggml_sub(ctx0, new_state, state), gate));
     }
     cur = state;
+    auto * out_c = has_cache ? model.cached_alpha : conditions.back();
     for (uint32_t i = 0; i < model.n_output; ++i) {
-        cur = build_layer(inp, cur, conditions.back(), il++);
+        cur = build_layer(inp, cur, out_c, il++);
     }
     if (out_ids) {
         cur = ggml_get_rows(ctx0, cur, out_ids);
@@ -234,12 +393,15 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
     cur = build_norm(cur, l.attn_norm, nullptr, LLM_NORM_RMS, il);
     ggml_tensor * gate = nullptr;
     if (condition) {
-        auto * scale = ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
-        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(c.beta, condition));
-        gate = ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
+        const bool use_cache = (condition == model.cached_alpha);
+        auto * scale = use_cache ? model.cached_layer_cond[il].scale : ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
+        auto * beta  = use_cache ? model.cached_layer_cond[il].beta  : build_linear(c.beta, condition);
+        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), beta);
+        gate = use_cache ? model.cached_layer_cond[il].gate : ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
         if (c.adapter_down) {
             auto * adapter = build_lora_mm(c.adapter_down, cur);
-            adapter = ggml_mul(ctx0, adapter, build_linear(c.adapter_gate, condition));
+            auto * agate = use_cache ? model.cached_layer_cond[il].adapter_gate : build_linear(c.adapter_gate, condition);
+            adapter = ggml_mul(ctx0, adapter, agate);
             cur = ggml_add(ctx0, cur, build_lora_mm(c.adapter_up, adapter));
         }
     }

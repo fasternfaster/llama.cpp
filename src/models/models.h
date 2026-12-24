@@ -7,6 +7,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -193,6 +194,23 @@ struct llama_model_dory2 : public llama_model_base {
     linear cond_up, cond_down, entry_gamma, entry_beta, exit_gate, input_mix, state_update;
     ggml_tensor * entry_norm = nullptr;
     ggml_tensor * state_alpha = nullptr;
+
+    struct layer_cond_cache {
+        ggml_tensor * scale = nullptr;
+        ggml_tensor * beta = nullptr;
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * adapter_gate = nullptr;
+    };
+    mutable std::once_flag cond_cache_once;
+    mutable ggml_context_ptr cond_cache_ctx;
+    mutable ggml_backend_buffer_ptr cond_cache_buf;
+    mutable ggml_tensor * cached_alpha = nullptr;
+    mutable std::vector<ggml_tensor *> cached_entry_scale;
+    mutable std::vector<ggml_tensor *> cached_entry_beta;
+    mutable std::vector<ggml_tensor *> cached_input_mix;
+    mutable std::vector<ggml_tensor *> cached_exit_gate;
+    mutable std::vector<layer_cond_cache> cached_layer_cond;
+    void ensure_cond_cache() const;
 
     uint32_t graph_nodes_per_tensor() const override { return 64; }
     uint32_t n_layer_physical() const override { return pattern.size(); }
