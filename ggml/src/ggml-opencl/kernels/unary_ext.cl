@@ -109,3 +109,5 @@ UNARY_EXT(floor,        floor(x),                                          floor
 UNARY_EXT(ceil,         ceil(x),                                           ceil(x))
 UNARY_EXT(round,        round(x),                                          round(x))
 UNARY_EXT(trunc,        trunc(x),                                          trunc(x))
+UNARY_EXT(sin,          sin(x),                                            sin(x))
+UNARY_EXT(cos,          cos(x),                                            cos(x))

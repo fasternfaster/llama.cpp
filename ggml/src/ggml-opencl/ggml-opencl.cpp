@@ -1652,14 +1652,6 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
     ggml_cl_pin_self pin;
 
-    struct MarkerGuard {
-        cl_event ev = nullptr;
-        ~MarkerGuard() {
-            if (ev != nullptr) {
-                clReleaseEvent(ev);
-            }
-        }
-    } prev_marker;
     int dispatches_since_flush = 0;
     const int64_t graph_start_us = ggml_time_us();
     int64_t last_yield_us = graph_start_us;
@@ -1673,6 +1665,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             return;
         }
         if (in_heavy_graph) {
+            if (++dispatches_since_flush < 32) {
+                return;
+            }
+            dispatches_since_flush = 0;
             clFinish(backend_ctx->queue);
             const int64_t now_us = ggml_time_us();
             const int64_t op_us = now_us - op_start_us;
@@ -1681,43 +1677,26 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                 max_op_name = op_name != nullptr ? op_name : "";
             }
             if (now_us - last_yield_us >= 32000) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
                 yields++;
                 last_yield_us = ggml_time_us();
             }
             op_start_us = ggml_time_us();
             return;
         }
-        if (++dispatches_since_flush < 32) {
+        if (++dispatches_since_flush < 256) {
             return;
         }
         dispatches_since_flush = 0;
-        cl_event cur_marker = nullptr;
-        cl_int mk_err = clEnqueueMarkerWithWaitList(backend_ctx->queue, 0, nullptr, &cur_marker);
         clFlush(backend_ctx->queue);
-        if (prev_marker.ev != nullptr) {
-            clWaitForEvents(1, &prev_marker.ev);
-            clReleaseEvent(prev_marker.ev);
-            prev_marker.ev = nullptr;
-            const int64_t now_us = ggml_time_us();
-            if (now_us - graph_start_us >= 80000) {
-                in_heavy_graph = true;
-                clFinish(backend_ctx->queue);
-                if (cur_marker != nullptr) {
-                    clReleaseEvent(cur_marker);
-                    cur_marker = nullptr;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                yields++;
-                last_yield_us = ggml_time_us();
-                op_start_us = last_yield_us;
-                return;
-            }
-        }
-        if (mk_err == CL_SUCCESS && cur_marker != nullptr) {
-            prev_marker.ev = cur_marker;
-        } else if (cur_marker != nullptr) {
-            clReleaseEvent(cur_marker);
+        const int64_t now_us = ggml_time_us();
+        if (now_us - graph_start_us >= 600000) {
+            in_heavy_graph = true;
+            clFinish(backend_ctx->queue);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            yields++;
+            last_yield_us = ggml_time_us();
+            op_start_us = last_yield_us;
         }
     };
 
@@ -2019,6 +1998,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_ADD_ID:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_LOG:
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
             return op->src[0]->type == op->type && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
         case GGML_OP_LEAKY_RELU:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
@@ -3261,6 +3242,18 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                 return false;
             }
             func = ggml_cl_log;
+            break;
+        case GGML_OP_SIN:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_sin;
+            break;
+        case GGML_OP_COS:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_cos;
             break;
         case GGML_OP_SQR:
             if (!any_on_device) {
