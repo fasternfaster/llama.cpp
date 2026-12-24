@@ -2163,12 +2163,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
         case GGML_OP_GATED_DELTA_NET:
             {
-                // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}.
+                // Only F32 -> F32: square S_v in {16, 32, 64, 128}, or rectangular S_k=64, S_v=32 scalar gate (Dory 2.0).
                 if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
                     return false;
                 }
+                const int64_t S_k = op->src[0]->ne[0];
                 const int64_t S_v = op->src[2]->ne[0];
-                return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
+                if (S_k == S_v) {
+                    return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
+                }
+                return S_k == 64 && S_v == 32 && op->src[3]->ne[0] == 1;
             }
         case GGML_OP_CONCAT:
             {

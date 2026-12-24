@@ -14,19 +14,22 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
         const std::string kernel_src = read_file("gated_delta_net.cl");
     #endif
 
-        const int gdn_sizes[4] = { 16, 32, 64, 128 };
+        const struct { int S_K; int S_V; } gdn_sizes[5] = {
+            { 16, 16 }, { 32, 32 }, { 64, 64 }, { 128, 128 }, { 64, 32 }
+        };
         const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
         if (sg_size < 0) {
             GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
             exit(1);
         }
 
-        for (int si = 0; si < 4; si++) {
-            const int S_V = gdn_sizes[si];
+        for (int si = 0; si < 5; si++) {
+            const int S_K = gdn_sizes[si].S_K;
+            const int S_V = gdn_sizes[si].S_V;
 
             // MUST match the dispatcher heuristic in ggml_cl_gated_delta_net_recurrent exactly.
             int lanes_per_column;
-            if (S_V >= 128) {
+            if (S_K != S_V || S_V >= 128) {
                 lanes_per_column = 8;
             } else {
                 lanes_per_column = std::min(S_V, sg_size);
@@ -34,17 +37,17 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
 
             // Round LANES_PER_COLUMN down until it is:
             //  * power-of-two
-            //  * divides both S_V and sg_size
+            //  * divides both S_K and sg_size
             while (lanes_per_column > 1 &&
                     (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
-                    (S_V % lanes_per_column) != 0 ||
+                    (S_K % lanes_per_column) != 0 ||
                     (sg_size % lanes_per_column) != 0)) {
                 lanes_per_column >>= 1;
             }
 
             GGML_ASSERT(lanes_per_column >= 1);
             GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
-            GGML_ASSERT((S_V % lanes_per_column) == 0);
+            GGML_ASSERT((S_K % lanes_per_column) == 0);
             GGML_ASSERT((sg_size % lanes_per_column) == 0);
 
             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
@@ -54,12 +57,14 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
                     use_qcom_shuffle = 1;
                 }
             }
-            for (int kda = 0; kda < 2; kda++) {
+            const int kda_limit = (S_K != S_V) ? 1 : 2;
+            for (int kda = 0; kda < kda_limit; kda++) {
                 for (int tgpp = 0; tgpp < 2; tgpp++) {
                     const int cpl = (tgpp == 0) ? 1 : 4;
                     const int spw  = (tgpp == 0) ? 1 : 1;
 
                     std::string opts = compile_opts;
+                    opts += " -DS_K=" + std::to_string(S_K);
                     opts += " -DS_V=" + std::to_string(S_V);
                     opts += " -DKDA=" + std::to_string(kda);
                     opts += " -DSUBGROUP_SIZE=" + std::to_string(sg_size);
@@ -158,8 +163,8 @@ static int64_t ggml_cl_gdn_chunk_tokens(const ggml_backend_opencl_context * back
     const int64_t CH       = 64;
     // Not with replay inputs (src[6..9]): the pending tokens must update the state before the
     // first chunk, and only the recurrent kernel replays them.
-    if (!backend_ctx->gdn_chunk || backend_ctx->gated_delta_net.kernel_gdn_chunk_scan == nullptr || S_v != 128 || kda ||
-        dst->src[6] != nullptr) {
+    if (!backend_ctx->gdn_chunk || backend_ctx->gated_delta_net.kernel_gdn_chunk_scan == nullptr ||
+        dst->src[0]->ne[0] != S_v || S_v != 128 || kda || dst->src[6] != nullptr) {
         return 0;
     }
     const int64_t reserve = K > 1 ? K : 0;
@@ -180,11 +185,12 @@ int ggml_opencl_try_gdn_cache_fusion(ggml_backend_opencl_context * backend_ctx, 
     }
 
     const ggml_tensor * src_v     = gdn->src[2];
+    const int64_t       S_k       = gdn->src[0]->ne[0];
     const int64_t       S_v       = src_v->ne[0];
     const int64_t       H         = src_v->ne[1];
     const int64_t       n_tokens  = src_v->ne[2];
     const int64_t       n_seqs    = src_v->ne[3];
-    const int64_t       D         = S_v * S_v * H;
+    const int64_t       D         = S_k * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0);
     const int64_t       n_written = std::min<int64_t>(n_tokens, K);
 
@@ -250,7 +256,7 @@ int ggml_opencl_try_gdn_state_fusion(ggml_backend_opencl_context * backend_ctx, 
     }
     const ggml_tensor * src_v  = gdn->src[2];
     const ggml_tensor * st     = gdn->src[5];
-    const int64_t       D      = src_v->ne[0] * src_v->ne[0] * src_v->ne[1];
+    const int64_t       D      = gdn->src[0]->ne[0] * src_v->ne[0] * src_v->ne[1];
     const int64_t       n_seqs = src_v->ne[3];
     if (n_seqs != 1) {
         return -1;
@@ -420,6 +426,7 @@ void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst
 
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
 
+    const cl_uint S_k      = (cl_uint) src_q->ne[0];
     const cl_uint S_v      = (cl_uint) src_v->ne[0];
     const cl_uint H_v      = (cl_uint) src_v->ne[1];
     const cl_uint n_tokens = (cl_uint) src_v->ne[2];
@@ -430,16 +437,21 @@ void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst
     const cl_uint keep     = replay ? (cl_uint) ggml_get_op_params_i32(dst, 2) : 0;
 
     int si;
-    switch (S_v) {
-        case 16:  si = 0; break;
-        case 32:  si = 1; break;
-        case 64:  si = 2; break;
-        case 128: si = 3; break;
-        default:
-            GGML_ASSERT(false && "ggml_cl_gated_delta_net: unsupported S_v");
+    if (S_k == 64 && S_v == 32) {
+        si = 4;
+    } else {
+        GGML_ASSERT(S_k == S_v);
+        switch (S_v) {
+            case 16:  si = 0; break;
+            case 32:  si = 1; break;
+            case 64:  si = 2; break;
+            case 128: si = 3; break;
+            default:
+                GGML_ASSERT(false && "ggml_cl_gated_delta_net: unsupported S_v");
+        }
     }
 
-    const int kda = (src_g->ne[0] == (int64_t) S_v) ? 1 : 0;
+    const int kda = (src_g->ne[0] == (int64_t) S_k) ? 1 : 0;
 
     // TODO: Optimize when S_v!=128. Not necessary for now as Qwen3.5/6 are all S_v=128
     // token generation mode (tgpp=0):
@@ -483,7 +495,7 @@ void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst
     const cl_uint H_k = (cl_uint) src_q->ne[1];
     const cl_uint rq3 = (cl_uint)(src_v->ne[3] / src_q->ne[3]);
 
-    const float scale = 1.0f / sqrtf((float) S_v);
+    const float scale = 1.0f / sqrtf((float) S_k);
 
     ggml_tensor_extra_cl * extra_q     = (ggml_tensor_extra_cl *) src_q->extra;
     ggml_tensor_extra_cl * extra_k     = (ggml_tensor_extra_cl *) src_k->extra;
@@ -603,7 +615,7 @@ void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst
         // snapshots: the cache view the skipped cpy would have filled, or the dst tail
         cl_mem   snap_mem         = extra_dst->data_device;
         cl_ulong off_snap         = off_dst + (cl_ulong) s_off * sizeof(float);
-        cl_uint  snap_slot_stride = S_v * S_v * H_v * n_seqs;
+        cl_uint  snap_slot_stride = S_k * S_v * H_v * n_seqs;
         if (fused->snap_view != nullptr) {
             ggml_tensor_extra_cl * extra_cache = (ggml_tensor_extra_cl *) fused->snap_view->extra;
             GGML_ASSERT(extra_cache);
@@ -642,7 +654,7 @@ void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst
     //   S_v >= 128  -> prefer 8 lanes/column (good occupancy & register pressure tradeoff)
     //   else        -> min(S_v, subgroup_size)
     int lanes_per_column;
-    if ((int)S_v >= 128) {
+    if (S_k != S_v || (int)S_v >= 128) {
         lanes_per_column = 8;
     } else {
         lanes_per_column = std::min((int)S_v, sg_size);
@@ -651,17 +663,17 @@ void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst
     // Max workgroup size for Adreno 750 is 1024
     const int wg_size = sg_size * spw;
 
-    // Ensure lanes_per_column is a power-of-two and divides both S_v and subgroup_size.
+    // Ensure lanes_per_column is a power-of-two and divides both S_k and subgroup_size.
     // (Required for lane-group shuffle-xor reduction correctness.)
     while (lanes_per_column > 1 &&
             (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
-            (((int)S_v % lanes_per_column) != 0) ||
+            (((int)S_k % lanes_per_column) != 0) ||
             (sg_size % lanes_per_column) != 0)) {
         lanes_per_column >>= 1;
     }
     GGML_ASSERT(lanes_per_column >= 1);
     GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
-    GGML_ASSERT(((int)S_v % lanes_per_column) == 0);
+    GGML_ASSERT(((int)S_k % lanes_per_column) == 0);
     GGML_ASSERT((sg_size % lanes_per_column) == 0);
 
     const int cols_per_wg = spw * (sg_size / lanes_per_column) * cpl;

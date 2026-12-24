@@ -440,9 +440,9 @@ struct ggml_opencl_ssm_conv_kernels {
 };
 
 struct ggml_opencl_gated_delta_net_kernels {
-    cl_kernel kernel_gated_delta_net_f32[4][2][2][2];
+    cl_kernel kernel_gated_delta_net_f32[5][2][2][2];
     // GDN_FUSED_IO=1 variants, built on first use from the same options
-    cl_kernel kernel_gated_delta_net_f32_fused[4][2][2][2];
+    cl_kernel kernel_gated_delta_net_f32_fused[5][2][2][2];
     // Chunkwise (WY) gated_delta_net prefill, S_V=128 scalar gate only; see
     // kernels/gated_delta_net_chunk.cl. Default on for X2-class Adreno; GGML_OPENCL_GDN_CHUNK=0/1
     // forces it off/on.

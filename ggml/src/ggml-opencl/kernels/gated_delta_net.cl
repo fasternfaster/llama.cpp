@@ -15,6 +15,9 @@
 #ifndef S_V
 #define S_V 128
 #endif
+#ifndef S_K
+#define S_K S_V
+#endif
 #ifndef KDA
 #define KDA 0
 #endif
@@ -50,7 +53,7 @@
 #define LANE_GROUPS_PER_SG  (SUBGROUP_SIZE / LANES_PER_COLUMN)
 #define COLS_PER_SG         (LANE_GROUPS_PER_SG * COLS_PER_LANE_GROUP)
 #define COLS_PER_WG         (SUBGROUPS_PER_WG * COLS_PER_SG)
-#define ROWS_PER_LANE       (S_V / LANES_PER_COLUMN)
+#define ROWS_PER_LANE       (S_K / LANES_PER_COLUMN)
 
 #if USE_QCOM_SUBGROUP_SHUFFLE
 #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
@@ -159,7 +162,7 @@ kernel void kernel_gated_delta_net(
     const uint iq1 = head_id % H_k; // head index for Q and K
     const uint iq3 = seq_id / rq3; // seq index for Q and K
 
-    const uint state_size = S_V * S_V;
+    const uint state_size = S_K * S_V;
     // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
     const uint state_base = (seq_id * H_v + head_id) * state_size;
     const uint q_off_base  = iq3 * sq3 + iq1 * sq1;
@@ -197,7 +200,7 @@ kernel void kernel_gated_delta_net(
         const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
         #pragma unroll
         for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[cg][r] = data_state[STATE_IN_BASE + col * S_V + r * LANES_PER_COLUMN + lane];
+            s_shard[cg][r] = data_state[STATE_IN_BASE + col * S_K + r * LANES_PER_COLUMN + lane];
         }
     }
 
@@ -266,7 +269,7 @@ kernel void kernel_gated_delta_net(
             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
             #pragma unroll
             for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                SNAP_DST[FINAL_BASE + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+                SNAP_DST[FINAL_BASE + col * S_K + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
             }
         }
     }
@@ -292,7 +295,7 @@ kernel void kernel_gated_delta_net(
             const uint i = r * LANES_PER_COLUMN + lane;
             k_reg[r] = data_k[k_off + i];
             q_reg[r] = data_q[q_off + i];
-            g_exp[r] = exp(data_g[gb_off * S_V + i]);
+            g_exp[r] = exp(data_g[gb_off * S_K + i]);
         }
 #else
         const float g_val = exp(data_g[gb_off]);
@@ -357,7 +360,7 @@ kernel void kernel_gated_delta_net(
                     const uint slot_base = SNAP_SLOT((uint)target_slot);
                     #pragma unroll
                     for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                        SNAP_DST[slot_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+                        SNAP_DST[slot_base + col * S_K + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
                     }
                 }
             }
@@ -375,7 +378,7 @@ kernel void kernel_gated_delta_net(
             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
             #pragma unroll
             for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                SNAP_DST[FINAL_BASE + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+                SNAP_DST[FINAL_BASE + col * S_K + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
             }
         }
     }

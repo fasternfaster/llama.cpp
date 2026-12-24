@@ -791,7 +791,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_conv_3d_kernels conv_3d = {};
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
-    std::string gated_delta_net_opts[4][2][2][2]; // build options of gated_delta_net.kernel_gated_delta_net_f32
+    std::string gated_delta_net_opts[5][2][2][2]; // build options of gated_delta_net.kernel_gated_delta_net_f32
     static constexpr int gdn_chunk_ncol = 8; // state columns per scan workgroup (NCOL)
     bool gdn_chunk = false;
     ggml_cl_buffer prealloc_gdn_chunk; // W/Qg/Kg/U/Kb/Qb/P/gamma per (chunk, head, seq)
