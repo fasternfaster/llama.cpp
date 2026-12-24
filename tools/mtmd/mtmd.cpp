@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -620,7 +621,9 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
-        /* skip_audio        */ false,
+        /* skip_audio            */ false,
+        /* gen_audio_use_gpu     */ true,
+        /* skip_gen_depthformer  */ false,
     };
     return params;
 }
@@ -835,6 +838,7 @@ struct mtmd_context {
     // must outlive the subcontexts below
     mtmd_models models;
     std::unique_ptr<mtmd_backends> backends; // shared by the subcontexts
+    std::unique_ptr<mtmd_backends> backends_gen_a; // used when gen_audio_use_gpu differs from use_gpu
 
     // held by every public function that runs a graph, the internals never lock
     std::mutex compute_mutex;
@@ -949,6 +953,9 @@ struct mtmd_context {
         }
 
         ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        ggml_backend_dev_t device_gen_a = ctx_params.gen_audio_use_gpu == ctx_params.use_gpu
+            ? device
+            : mtmd_select_device(ctx_params.gen_audio_use_gpu, ctx_params.device);
 
         mtmd_model_params model_params;
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
@@ -957,11 +964,17 @@ struct mtmd_context {
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
         model_params.skip_audio                  = ctx_params.skip_audio;
+        model_params.skip_gen_depthformer        = ctx_params.skip_gen_depthformer;
 
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-        models = mtmd_model_load(mmproj_fname, model_params, buft);
+        ggml_backend_buffer_type_t buft_gen_a = device_gen_a == device
+            ? buft
+            : (device_gen_a
+                ? ggml_backend_dev_buffer_type(device_gen_a)
+                : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+        models = mtmd_model_load(mmproj_fname, model_params, buft, buft_gen_a);
 
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
@@ -991,7 +1004,14 @@ struct mtmd_context {
             ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, sctx_params);
         }
         if (models.gen_a) {
-            ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
+            if (device_gen_a != device) {
+                backends_gen_a = std::make_unique<mtmd_backends>(device_gen_a, no_alloc ? 1 : ctx_params.n_threads,
+                                                                 models.gen_a->max_nodes,
+                                                                 ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends_gen_a, sctx_params);
+            } else {
+                ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
+            }
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
             yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
@@ -3816,6 +3836,8 @@ static int32_t mtmd_gen_wav_lfm3a(mtmd_context * ctx, mtmd_gen_state * state, co
         GGML_ASSERT(feats.size() % (2 * (size_t) n_bins) == 0);
         const size_t n_frames = feats.size() / (2 * (size_t) n_bins);
         std::vector<float> spec(2 * (size_t) n_bins);
+        const int64_t t_istft0 = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
         for (size_t f = 0; f < n_frames; f++) {
             const float * fr = feats.data() + f * 2 * n_bins;
             for (int j = 0; j < n_bins; j++) {
@@ -3826,6 +3848,9 @@ static int32_t mtmd_gen_wav_lfm3a(mtmd_context * ctx, mtmd_gen_state * state, co
             const std::vector<float> pcm = state->istft->process_frame(spec.data());
             audio.insert(audio.end(), pcm.begin(), pcm.end());
         }
+        const int64_t t_istft1 = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        mtmd_subctx_gen_stage_set_istft(t_istft1 - t_istft0);
     }
 
     out->audio     = audio.data();
@@ -4914,6 +4939,50 @@ int32_t mtmd_gen_audio_process(mtmd_context * ctx, mtmd_gen_state * state, const
     }
 }
 
+bool mtmd_gen_stage_take(struct mtmd_gen_stage_us * out) {
+    if (out == nullptr) {
+        return false;
+    }
+    return mtmd_subctx_gen_stage_take(out);
+}
+
+static mtmd_lfm3_depth_fn g_lfm3_depth_fn = nullptr;
+static void * g_lfm3_depth_user = nullptr;
+
+void mtmd_lfm3_set_depth_fn(mtmd_lfm3_depth_fn fn, void * user) {
+    g_lfm3_depth_fn = fn;
+    g_lfm3_depth_user = user;
+}
+
+bool mtmd_lfm3_depth_enabled(void) {
+    return g_lfm3_depth_fn != nullptr;
+}
+
+bool mtmd_lfm3_depth(const float * hidden, int n_hidden, const int32_t * codes, int n_codes, float * logits, int n_logits) {
+    if (g_lfm3_depth_fn == nullptr) {
+        return false;
+    }
+    return g_lfm3_depth_fn(hidden, n_hidden, codes, n_codes, logits, n_logits, g_lfm3_depth_user);
+}
+
+size_t mtmd_gen_depth_skipped_bytes(const mtmd_context * ctx) {
+    if (ctx == nullptr || ctx->ctx_gen_a == nullptr) {
+        return 0;
+    }
+    return ctx->ctx_gen_a->model.gen_depth_skipped_bytes;
+}
+
+bool mtmd_gen_depth_external(const mtmd_context * ctx) {
+    return ctx != nullptr && ctx->ctx_gen_a != nullptr && ctx->ctx_gen_a->model.gen_depth_external;
+}
+
+int32_t mtmd_lfm3_external_depth_vocab(const mtmd_context * ctx) {
+    if (!mtmd_gen_depth_external(ctx)) {
+        return 0;
+    }
+    return ctx->ctx_gen_a->model.hparams.gen_code_n_vocab;
+}
+
 mtmd_batch * mtmd_batch_init(mtmd_context * ctx) {
     return new mtmd_batch(ctx);
 }
@@ -5864,6 +5933,11 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
         if (ctx->backends->output_size) {
             total_mem[ggml_backend_get_device(ctx->backends->backend)] += ctx->backends->output_size;
+        }
+        if (ctx->backends_gen_a) {
+            for (auto & [dev, size] : ctx->backends_gen_a->get_mem_compute()) {
+                total_mem[dev] += size;
+            }
         }
         for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
             if (m) {

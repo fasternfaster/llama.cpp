@@ -247,6 +247,9 @@ struct mtmd_hparams {
     int32_t wav_dac_n_res        = 0;
     int32_t wav_tfm_swa          = 0; // pre_transformer's KV cache size, in frames
     int32_t wav_frame_stack      = 0; // lfm3a codec: decoder positions per frame
+    // lfm3a depthformer: shape of a.gen.code.embd. Kept when that tensor is not allocated.
+    int32_t gen_code_n_vocab     = 0;
+    int32_t gen_code_n_cb        = 0;
 
     // fish_s2_spkenc in a drama3_gen mmproj: backbone rows as drama3_gen builds them
     bool spkenc_drama3_rows = false;
@@ -1690,6 +1693,13 @@ struct mtmd_model {
     // qformer projector(s)
     std::vector<qf_block> qf_proj_blocks;
 
+    // Quantized feedback table that OpenCL get_rows cannot read. Kept on the CPU
+    // so a speech frame does not copy the whole table off the GPU.
+    ggml_context_ptr ctx_host_rows;
+    ggml_backend_buffer_ptr buf_host_rows;
+    bool gen_depth_external = false;
+    size_t gen_depth_skipped_bytes = 0;
+
     bool audio_has_avgpool() const {
         return proj_type == PROJECTOR_TYPE_QWEN2A
             || proj_type == PROJECTOR_TYPE_HIGGS_AUDIO
@@ -1730,6 +1740,7 @@ struct mtmd_model_params {
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
     bool skip_audio = false; // BindX: never load the audio model, even if the file has audio tensors
+    bool skip_gen_depthformer = false; // BindX: LFM3 NPU file holds the depthformer
 };
 
 // the modalities of an mmproj file, a missing one is nullptr
@@ -1740,7 +1751,7 @@ struct mtmd_models {
 };
 
 // the weights are allocated in buft, throws on error
-mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft);
+mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft, ggml_backend_buffer_type_t buft_gen_a = nullptr);
 
 struct mtmd_model_caps {
     bool has_vision;
